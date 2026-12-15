@@ -66,13 +66,14 @@ type Config struct {
 }
 
 type Agent struct {
-	cfg    Config
-	source SupplySource
-	stream PlanStream
-	scaler Scaler
-	routes RouteReconciler
-	cache  PlanCache
-	now    func() time.Time
+	cfg     Config
+	source  SupplySource
+	stream  PlanStream
+	scaler  Scaler
+	routes  RouteReconciler
+	cache   PlanCache
+	now     func() time.Time
+	watcher *supply.StockoutWatcher
 
 	mu         sync.Mutex
 	lastPlan   *domain.PlacementPlan
@@ -96,6 +97,7 @@ func New(cfg Config, source SupplySource, stream PlanStream, scaler Scaler, rout
 		routes:  routes,
 		cache:   cache,
 		now:     time.Now,
+		watcher: supply.NewStockoutWatcher(),
 		applied: map[string]int{},
 	}
 }
@@ -128,7 +130,45 @@ func (a *Agent) Snapshot(ctx context.Context) (domain.SupplySnapshot, error) {
 	if obs.ClusterName == "" {
 		obs.ClusterName = a.cfg.ClusterName
 	}
-	return supply.BuildSnapshot(obs, a.nowUTC())
+	now := a.nowUTC()
+	snap, err := supply.BuildSnapshot(obs, now)
+	if err != nil {
+		return domain.SupplySnapshot{}, err
+	}
+	// T3.1: apply stockout/spot event watcher cooldowns and keep the pool in
+	// STOCKOUT_COOLDOWN for the full exponential backoff window even when the
+	// event is no longer present in the current Kubernetes event list.
+	a.mu.Lock()
+	if a.watcher == nil {
+		a.watcher = supply.NewStockoutWatcher()
+	}
+	watcher := a.watcher
+	a.mu.Unlock()
+	watcher.Cooldowns.SetClock(func() time.Time { return now })
+	if len(obs.CapacityEvents) > 0 {
+		states := watcher.Observe(obs.CapacityEvents)
+		for _, st := range states {
+			if st.State == domain.PoolStockoutCooldown && st.Pool == snap.Pool && st.Until.After(now) {
+				watcher.Cooldowns.SetClock(func() time.Time { return now })
+				// Observe already triggers cooldown/Until using tracker clock; just
+				// make sure the signal is forwarded.
+				snap.StockoutSignals = append(snap.StockoutSignals, st.Signal)
+			}
+		}
+	}
+	if watcher.Cooldowns.Active(snap.Pool) {
+		found := false
+		for _, sig := range snap.StockoutSignals {
+			if sig == "STOCKOUT_COOLDOWN_ACTIVE" {
+				found = true
+				break
+			}
+		}
+		if !found {
+			snap.StockoutSignals = append(snap.StockoutSignals, "STOCKOUT_COOLDOWN_ACTIVE")
+		}
+	}
+	return snap, nil
 }
 
 func (a *Agent) PushSupply(ctx context.Context) error {

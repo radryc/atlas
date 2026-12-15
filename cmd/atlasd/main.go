@@ -16,7 +16,9 @@ import (
 
 	"github.com/radryc/atlas/internal/api"
 	"github.com/radryc/atlas/internal/control"
+	"github.com/radryc/atlas/internal/guard"
 	"github.com/radryc/atlas/internal/store"
+	"github.com/radryc/atlas/internal/supply"
 	"github.com/radryc/atlas/internal/telemetry"
 	atlasv1 "github.com/radryc/atlas/pkg/proto/atlas/v1"
 	"google.golang.org/grpc"
@@ -58,6 +60,10 @@ func run() error {
 	st := store.NewFS(storeRoot)
 	ctrl := control.New(st)
 	ctrl.Metrics = metrics
+	if doctorURL := strings.TrimSpace(os.Getenv("ATLAS_DOCTOR_URL")); doctorURL != "" {
+		ctrl.Timeline = api.NewDoctorTimelineEmitter(doctorURL, os.Getenv("ATLAS_DOCTOR_TOKEN"))
+		ctrl.DownstreamChecker = &guard.DoctorDownstreamChecker{BaseURL: doctorURL, Token: os.Getenv("ATLAS_DOCTOR_TOKEN")}
+	}
 
 	auth, err := buildAuthenticator(ctx)
 	if err != nil {
@@ -93,6 +99,24 @@ func run() error {
 		}
 	}()
 
+	// Cost rate blending (Phase 3, ATLAS_COST_BLEND=true).
+	costBlend := strings.EqualFold(os.Getenv("ATLAS_COST_BLEND"), "true")
+	doctorRates := &supply.HTTPDoctorRateClient{
+		BaseURL: os.Getenv("ATLAS_DOCTOR_URL"),
+		Token:   os.Getenv("ATLAS_DOCTOR_TOKEN"),
+	}
+	refreshRates := func() {
+		if !costBlend || strings.TrimSpace(doctorRates.BaseURL) == "" {
+			return
+		}
+		rates, err := doctorRates.Fetch(ctx, envOr("ATLAS_TENANT", "default"))
+		if err != nil {
+			log.Printf("atlasd: doctor-cost rate blend failed: %v", err)
+			return
+		}
+		ctrl.SetDoctorRates(rates)
+	}
+
 	// Reconcile loop.
 	go func() {
 		ticker := time.NewTicker(interval)
@@ -102,6 +126,7 @@ func run() error {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
+				refreshRates()
 				if _, err := ctrl.ReconcileAll(ctx); err != nil {
 					log.Printf("atlasd: reconcile failed: %v", err)
 				}

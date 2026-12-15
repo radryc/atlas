@@ -62,6 +62,7 @@ type Observation struct {
 	Deployments           []Deployment
 	Metrics               map[string]WorkloadMetrics
 	StockoutEvents        []string
+	CapacityEvents        []CapacityEvent
 	PreemptionNotices     int
 	MeasuredRTTFromHomeMs map[string]float64
 }

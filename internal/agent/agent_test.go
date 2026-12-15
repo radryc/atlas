@@ -127,6 +127,55 @@ func TestAgentHandlePlanScalingRouteAndMonotonicEpoch(t *testing.T) {
 	}
 }
 
+func TestAgentSnapshotPersistsStockoutCooldownAcrossTicks(t *testing.T) {
+	now := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC)
+	src := &mutableSource{obs: supply.Observation{
+		Pool: "aws-eu", ClusterName: "prod-aws-eu-1",
+		Nodes:          []supply.Node{{Name: "n1", AllocatableCPU: 4000, AllocatableMem: 4 << 30}},
+		CapacityEvents: []supply.CapacityEvent{{Pool: "aws-eu", Kind: "NodeClaim", Reason: "InsufficientInstanceCapacity", Message: "no capacity"}},
+	}}
+	ag := New(Config{Pool: "aws-eu", ClusterName: "prod-aws-eu-1"}, src, nil, nil, nil, nil)
+	ag.SetNow(func() time.Time { return now })
+	snap1, err := ag.Snapshot(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(snap1.StockoutSignals) == 0 {
+		t.Fatal("expected stockout signal")
+	}
+	// Next tick has no fresh event but the exponential cooldown is still active.
+	src.obs.CapacityEvents = nil
+	now = now.Add(30 * time.Second)
+	snap2, err := ag.Snapshot(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundActive := false
+	for _, sig := range snap2.StockoutSignals {
+		if sig == "STOCKOUT_COOLDOWN_ACTIVE" {
+			foundActive = true
+		}
+	}
+	if !foundActive {
+		t.Fatalf("stockout cooldown did not persist across ticks: %v", snap2.StockoutSignals)
+	}
+	// After the first 2m cooldown expires the pool becomes healthy again.
+	now = now.Add(3 * time.Minute)
+	snap3, err := ag.Snapshot(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, sig := range snap3.StockoutSignals {
+		if sig == "STOCKOUT_COOLDOWN_ACTIVE" {
+			t.Fatalf("cooldown should expire after 2m: %v", snap3.StockoutSignals)
+		}
+	}
+}
+
+type mutableSource struct{ obs supply.Observation }
+
+func (m *mutableSource) Collect(context.Context) (supply.Observation, error) { return m.obs, nil }
+
 func TestAgentSnapshotAndRouteErrorKeepsCacheStatic(t *testing.T) {
 	cache := store.NewPlanCache(t.TempDir() + "/last-plan.json")
 	routes := &fakeRoutes{err: errors.New("api down")}

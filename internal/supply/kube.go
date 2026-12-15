@@ -167,6 +167,7 @@ func (s *KubeSource) Collect(ctx context.Context) (Observation, error) {
 		for _, ev := range events.Items {
 			ce := CapacityEvent{Pool: s.cfg.Pool, Kind: ev.InvolvedObject.Kind, Reason: ev.Reason, Message: ev.Message, At: ev.LastTimestamp.Time}
 			if stockout, preempt := ClassifyEvent(ce); stockout || preempt {
+				obs.CapacityEvents = append(obs.CapacityEvents, ce)
 				if stockout {
 					obs.StockoutEvents = append(obs.StockoutEvents, ev.Reason+": "+ev.Message)
 				}
@@ -187,10 +188,13 @@ func (s *KubeSource) Collect(ctx context.Context) (Observation, error) {
 				reason, _ := m["reason"].(string)
 				msg, _ := m["message"].(string)
 				ce := CapacityEvent{Pool: s.cfg.Pool, Kind: "NodeClaim", Reason: reason, Message: msg}
-				if stockout, preempt := ClassifyEvent(ce); stockout {
-					obs.StockoutEvents = append(obs.StockoutEvents, "NodeClaim "+reason+": "+msg)
-				} else if preempt {
-					obs.PreemptionNotices++
+				if stockout, preempt := ClassifyEvent(ce); stockout || preempt {
+					obs.CapacityEvents = append(obs.CapacityEvents, ce)
+					if stockout {
+						obs.StockoutEvents = append(obs.StockoutEvents, "NodeClaim "+reason+": "+msg)
+					} else if preempt {
+						obs.PreemptionNotices++
+					}
 				}
 			}
 		}

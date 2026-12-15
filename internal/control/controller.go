@@ -13,8 +13,10 @@ import (
 	"time"
 
 	"github.com/radryc/atlas/internal/domain"
+	"github.com/radryc/atlas/internal/guard"
 	"github.com/radryc/atlas/internal/optimizer"
 	"github.com/radryc/atlas/internal/store"
+	"github.com/radryc/atlas/internal/supply"
 	"github.com/radryc/atlas/internal/telemetry"
 )
 
@@ -35,10 +37,12 @@ type Controller struct {
 	subscribers map[uint64]chan domain.PlacementPlan
 	nextSubID   uint64
 	breakers    map[string]bool
+	doctorRates map[string]supply.DoctorRate
 
 	// Runtime hooks (optional).
-	Metrics  *telemetry.Metrics
-	Timeline TimelineEmitter
+	Metrics           *telemetry.Metrics
+	Timeline          TimelineEmitter
+	DownstreamChecker guard.DownstreamChecker
 
 	// Gateway cooldows and usage (Phase 2).
 	gatewayMu sync.RWMutex
@@ -69,6 +73,7 @@ func New(st store.Store) *Controller {
 		plans:       map[string]domain.PlacementPlan{},
 		subscribers: map[uint64]chan domain.PlacementPlan{},
 		breakers:    map[string]bool{},
+		doctorRates: map[string]supply.DoctorRate{},
 		cooldowns:   map[string]time.Time{},
 	}
 }
@@ -89,6 +94,25 @@ func (c *Controller) nowUTC() time.Time {
 	fn := c.now
 	c.mu.RUnlock()
 	return fn().UTC()
+}
+
+func (c *Controller) SetDoctorRates(rates map[string]supply.DoctorRate) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.doctorRates = map[string]supply.DoctorRate{}
+	for k, v := range rates {
+		c.doctorRates[k] = v
+	}
+}
+
+func (c *Controller) doctorRatesSnapshot() map[string]supply.DoctorRate {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	out := make(map[string]supply.DoctorRate, len(c.doctorRates))
+	for k, v := range c.doctorRates {
+		out[k] = v
+	}
+	return out
 }
 
 func (c *Controller) SetOutOfSync(pool string, value bool) {
@@ -246,6 +270,17 @@ func (c *Controller) ReconcileAll(ctx context.Context) ([]domain.PlacementPlan, 
 	if err != nil {
 		return nil, err
 	}
+	blend := supply.BlendRates(resources.rates, c.doctorRatesSnapshot(), now, supply.DoctorRateMaxAge)
+	resources.rates = blend.Rates
+	if c.Metrics != nil && c.Metrics.PoolRateStale != nil {
+		for pool := range resources.rates {
+			val := int64(0)
+			if blend.StalePools[pool] {
+				val = 1
+			}
+			c.Metrics.PoolRateStale.Record(ctx, val, telemetry.PoolAttrs(pool, "", ""))
+		}
+	}
 	poolStates, err := c.LoadDrains(ctx, now)
 	if err != nil {
 		return nil, err
@@ -281,6 +316,18 @@ func (c *Controller) ReconcileAll(ctx context.Context) ([]domain.PlacementPlan, 
 		}
 		pools := resources.poolsFor(poolSet)
 		prev := c.previousPlan(key)
+		localSaturated := workloadSaturated(w, supply[w.Spec.HomePool])
+		downstreamUnhealthy := false
+		if joins := joinedDependencies(w); len(joins) > 0 && c.DownstreamChecker != nil {
+			health, checkErr := c.DownstreamChecker.CheckDownstream(ctx, guard.DownstreamCheckRequest{
+				Tenant: w.Spec.Tenant, Partition: w.Spec.Partition, Intent: w.Spec.Intent, Joins: joins,
+			})
+			if checkErr != nil {
+				errs = append(errs, fmt.Errorf("downstream health %s: %w", key, checkErr))
+			} else if !health.Healthy {
+				downstreamUnhealthy = true
+			}
+		}
 		in := optimizer.Input{
 			Workload:        w,
 			PoolSet:         poolSet,
@@ -294,9 +341,11 @@ func (c *Controller) ReconcileAll(ctx context.Context) ([]domain.PlacementPlan, 
 			PoolStates:      poolStates,
 			PreviousPlan:    prev,
 			Guard: optimizer.GuardState{
-				Freeze:         freezeActive(freeze, w),
-				FreezeReason:   freezeReason(freeze, w),
-				BreakerTripped: breakers[key],
+				Freeze:              freezeActive(freeze, w),
+				FreezeReason:        freezeReason(freeze, w),
+				BreakerTripped:      breakers[key],
+				DownstreamUnhealthy: downstreamUnhealthy,
+				LocalSaturated:      localSaturated,
 			},
 			Now: now,
 		}
@@ -528,6 +577,49 @@ func (c *Controller) Simulate(ctx context.Context, key string, failPools []strin
 
 func workloadKey(w domain.WorkloadCapacity) string {
 	return strings.Join([]string{w.Spec.Tenant, w.Spec.Partition, w.Spec.Service}, "/")
+}
+
+func joinedDependencies(w domain.WorkloadCapacity) []string {
+	for _, key := range []string{"atlas.strata.io/joins", "guardian.strata.io/joins"} {
+		raw := strings.TrimSpace(w.Metadata.Annotations[key])
+		if raw == "" {
+			continue
+		}
+		var out []string
+		for _, join := range strings.Split(raw, ",") {
+			if j := strings.TrimSpace(join); j != "" {
+				out = append(out, j)
+			}
+		}
+		return out
+	}
+	return nil
+}
+
+func workloadSaturated(w domain.WorkloadCapacity, snap domain.SupplySnapshot) bool {
+	wn := w.Normalized()
+	for _, ws := range snap.Workloads {
+		if ws.Tenant != w.Spec.Tenant || ws.Partition != w.Spec.Partition || ws.Service != w.Spec.Service {
+			continue
+		}
+		util := ws.AvgCPUUtilization
+		if ws.AvgMemUtilization > util {
+			util = ws.AvgMemUtilization
+		}
+		if util >= wn.Spec.Triggers.UtilizationWatermark {
+			return true
+		}
+		if wn.Spec.Triggers.QueueDepthWatermark > 0 && ws.QueueDepth >= wn.Spec.Triggers.QueueDepthWatermark {
+			return true
+		}
+		if wn.Spec.Triggers.P99LatencyMs > 0 && ws.P99LatencyMs > wn.Spec.Triggers.P99LatencyMs {
+			return true
+		}
+		if wn.Spec.Triggers.Error429Rate > 0 && ws.Error429Rate > wn.Spec.Triggers.Error429Rate {
+			return true
+		}
+	}
+	return false
 }
 
 func expectedReleaseFor(w domain.WorkloadCapacity) string {

@@ -91,6 +91,7 @@ type Metrics struct {
 	SpilloverEvents      metricapi.Int64Counter
 	GuardrailTrips       metricapi.Int64Counter
 	EstimatedHourlySpend metricapi.Float64Gauge
+	PoolRateStale        metricapi.Int64Gauge
 	GatewayRequests      metricapi.Int64Counter
 	GatewayTokens        metricapi.Int64Counter
 	GatewayFailovers     metricapi.Int64Counter
@@ -126,6 +127,10 @@ func NewMetrics() (*Metrics, error) {
 			return nil, err
 		}
 		out.EstimatedHourlySpend, err = m.Float64Gauge("atlas_estimated_hourly_spend_usd")
+		if err != nil {
+			return nil, err
+		}
+		out.PoolRateStale, err = m.Int64Gauge("atlas_pool_rate_stale")
 		if err != nil {
 			return nil, err
 		}
