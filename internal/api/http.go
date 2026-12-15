@@ -909,16 +909,62 @@ func (s *Server) handleKeys(w http.ResponseWriter, r *http.Request, p Principal,
 		writeJSON(w, http.StatusCreated, key)
 		return nil
 	}
-	if len(rest) == 2 && r.Method == http.MethodDelete {
+	if len(rest) == 2 && (r.Method == http.MethodDelete || r.Method == http.MethodGet) {
 		tenant, keyID := rest[0], rest[1]
-		if err := requireScope(p, ScopeOperate, tenant, ""); err != nil {
+		if err := requireScope(p, ScopeOperate, tenant, ""); err != nil && r.Method == http.MethodDelete {
 			return err
+		}
+		if r.Method == http.MethodGet {
+			if err := requireScope(p, ScopeRead, tenant, ""); err != nil {
+				return err
+			}
+			var key domain.VirtualKey
+			obj, err := store.GetYAML(r.Context(), s.Store, store.KeyPath(tenant, keyID), &key)
+			if err != nil {
+				return err
+			}
+			w.Header().Set("X-Atlas-VersionId", obj.VersionID)
+			writeJSON(w, http.StatusOK, key)
+			return nil
 		}
 		obj, err := s.Store.Get(r.Context(), store.KeyPath(tenant, keyID))
 		if err != nil {
 			return err
 		}
 		return s.Store.Delete(r.Context(), store.KeyPath(tenant, keyID), obj.VersionID, mutationCtx(p, "revoke virtual key "+keyID))
+	}
+	if len(rest) == 1 && (r.Method == http.MethodGet || r.Method == http.MethodDelete) {
+		keyID := rest[0]
+		paths, err := s.Store.List(r.Context(), "keys/")
+		if err != nil {
+			return err
+		}
+		for _, path := range paths {
+			var key domain.VirtualKey
+			obj, err := store.GetYAML(r.Context(), s.Store, path, &key)
+			if err != nil {
+				continue
+			}
+			if key.KeyID != keyID {
+				continue
+			}
+			if !p.Allows(key.Tenant, key.Partition) {
+				return fmt.Errorf("%w: tenant/partition access denied", ErrForbidden)
+			}
+			if r.Method == http.MethodGet {
+				if err := requireScope(p, ScopeRead, key.Tenant, key.Partition); err != nil {
+					return err
+				}
+				w.Header().Set("X-Atlas-VersionId", obj.VersionID)
+				writeJSON(w, http.StatusOK, key)
+				return nil
+			}
+			if err := requireScope(p, ScopeOperate, key.Tenant, key.Partition); err != nil {
+				return err
+			}
+			return s.Store.Delete(r.Context(), path, obj.VersionID, mutationCtx(p, "revoke virtual key "+keyID))
+		}
+		return store.ErrNotFound
 	}
 	return store.ErrNotFound
 }

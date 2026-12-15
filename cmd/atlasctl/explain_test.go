@@ -225,6 +225,34 @@ func TestExplainAndSimulateCLI(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(storeDir, "atlas", "v1", "freeze.yaml")); err != nil {
 		t.Fatalf("freeze file missing: %v", err)
 	}
+	// Virtual key create/list/revoke CLI flow.
+	out.Reset()
+	errBuf.Reset()
+	if code := run([]string{"keys", "create", "--tenant", "acme", "--partition", "prod", "--poolset", "prod-eu", "--store", storeDir, "--format", "json"}, &out, &errBuf); code != 0 {
+		t.Fatalf("keys create failed: %s", errBuf.String())
+	}
+	var created struct {
+		KeyID      string            `json:"keyId"`
+		RawKey     string            `json:"rawKey"`
+		VirtualKey domain.VirtualKey `json:"virtualKey"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &created); err != nil {
+		t.Fatal(err)
+	}
+	if created.KeyID == "" || !strings.HasPrefix(created.RawKey, "sk-strata-") || created.VirtualKey.KeyHashSHA256 == "" {
+		t.Fatalf("unexpected created key: %+v", created)
+	}
+	out.Reset()
+	if code := run([]string{"keys", "list", "--tenant", "acme", "--store", storeDir, "--format", "json"}, &out, &errBuf); code != 0 {
+		t.Fatalf("keys list failed: %s", errBuf.String())
+	}
+	if !strings.Contains(out.String(), created.KeyID) {
+		t.Fatalf("keys list missing created key: %s", out.String())
+	}
+	out.Reset()
+	if code := run([]string{"keys", "revoke", created.KeyID, "--tenant", "acme", "--store", storeDir}, &out, &errBuf); code != 0 {
+		t.Fatalf("keys revoke failed: %s", errBuf.String())
+	}
 }
 
 func allocationTarget(plan domain.PlacementPlan, pool string) int {

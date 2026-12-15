@@ -4,6 +4,9 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -51,6 +54,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		err = cmdFreeze(args[1:], stdout)
 	case "unfreeze":
 		err = cmdUnfreeze(args[1:], stdout)
+	case "keys":
+		err = cmdKeys(args[1:], stdout)
 	default:
 		err = fmt.Errorf("unknown command %q", args[0])
 	}
@@ -74,6 +79,9 @@ Usage:
   atlasctl restore <pool> [--store DIR]
   atlasctl freeze [--partition P]... --reason REASON [--store DIR]
   atlasctl unfreeze [--partition P]... [--store DIR]
+  atlasctl keys create --tenant T --partition P [--poolset SET]... [--model M]... [--rpm N] [--tpm N]
+  atlasctl keys list [--tenant T] [--store DIR] [--format text|json]
+  atlasctl keys revoke <keyID> [--tenant T] [--store DIR]
 `)
 }
 
@@ -667,6 +675,154 @@ func cmdUnfreeze(args []string, stdout io.Writer) error {
 	}
 	fmt.Fprintf(stdout, "unfroze partitions; remaining freeze: global=%t partitions=%v\n", state.Global, state.Partitions)
 	return nil
+}
+
+func cmdKeys(args []string, stdout io.Writer) error {
+	if len(args) == 0 {
+		return errors.New("usage: atlasctl keys create|list|revoke ...")
+	}
+	sub := args[0]
+	fs := flag.NewFlagSet("keys "+sub, flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	storeDir := fs.String("store", defaultStoreRoot(), "Atlas store root")
+	tenant := fs.String("tenant", "default", "Tenant")
+	partition := fs.String("partition", "default", "Partition")
+	keyID := fs.String("key-id", "", "Key ID (default generated)")
+	by := fs.String("by", "atlasctl", "Principal ID for audit")
+	format := fs.String("format", "text", "Output format: text or json")
+	allowedPoolSets := fs.String("allowed-poolsets", "", "Comma-separated allowed CapacityPoolSets")
+	allowedModels := fs.String("allowed-models", "*", "Comma-separated allowed models")
+	var poolSets stringList
+	var models stringList
+	fs.Var(&poolSets, "poolset", "Allowed CapacityPoolSet (repeatable)")
+	fs.Var(&models, "model", "Allowed model (repeatable)")
+	rpm := fs.Int64("rpm", 60, "RPM limit")
+	tpm := fs.Int64("tpm", 0, "TPM limit")
+	maxConc := fs.Int("max-concurrency", 0, "Max concurrent requests")
+	daily := fs.Float64("daily-budget", 0, "Daily USD budget")
+	monthly := fs.Float64("monthly-budget", 0, "Monthly USD budget")
+	pos, err := parseFlexible(fs, args[1:])
+	if err != nil {
+		return err
+	}
+	ctx := context.Background()
+	fsStore := store.NewFS(*storeDir)
+	switch sub {
+	case "create":
+		if *tenant == "" || *partition == "" {
+			return errors.New("--tenant and --partition are required")
+		}
+		keyIDVal := *keyID
+		if keyIDVal == "" {
+			buf := make([]byte, 6)
+			_, _ = rand.Read(buf)
+			keyIDVal = "key-" + hex.EncodeToString(buf)
+		}
+		rawKey := make([]byte, 24)
+		if _, err := rand.Read(rawKey); err != nil {
+			return err
+		}
+		raw := "sk-strata-" + hex.EncodeToString(rawKey)
+		sum := sha256.Sum256([]byte(raw))
+		key := domain.VirtualKey{
+			KeyID: keyIDVal, Tenant: *tenant, Partition: *partition,
+			KeyHashSHA256: hex.EncodeToString(sum[:]),
+			RPMLimit:      *rpm, TPMLimit: *tpm, MaxConcurrency: *maxConc,
+			DailyBudgetUSD: *daily, MonthlyBudgetUSD: *monthly, Enabled: true,
+		}
+		if *allowedPoolSets != "" {
+			key.AllowedPoolSets = append(key.AllowedPoolSets, splitCSV(*allowedPoolSets)...)
+		}
+		key.AllowedPoolSets = append(key.AllowedPoolSets, poolSets...)
+		key.AllowedPoolSets = uniqueStrings(key.AllowedPoolSets)
+		if len(key.AllowedPoolSets) == 0 {
+			return errors.New("at least one --poolset or --allowed-poolsets is required")
+		}
+		if *allowedModels != "" {
+			key.AllowedModels = append(key.AllowedModels, splitCSV(*allowedModels)...)
+		}
+		key.AllowedModels = append(key.AllowedModels, models...)
+		key.AllowedModels = uniqueStrings(key.AllowedModels)
+		if err := key.Validate(); err != nil {
+			return err
+		}
+		path := store.KeyPath(key.Tenant, key.KeyID)
+		expected := ""
+		if obj, err := fsStore.Get(ctx, path); err == nil {
+			expected = obj.VersionID
+		} else if !errors.Is(err, store.ErrNotFound) {
+			return err
+		}
+		if _, err := store.PutYAML(ctx, fsStore, path, key, expected, mutationCtx(*by, "create virtual key "+key.KeyID)); err != nil {
+			return err
+		}
+		if *format == "json" {
+			return writeJSON(stdout, map[string]any{"keyId": key.KeyID, "rawKey": raw, "virtualKey": key})
+		}
+		fmt.Fprintf(stdout, "keyId: %s\nrawKey: %s\n", key.KeyID, raw)
+		return nil
+	case "revoke":
+		t := *tenant
+		id := *keyID
+		if len(pos) == 1 {
+			parts := strings.Split(pos[0], "/")
+			if len(parts) == 2 {
+				t, id = parts[0], parts[1]
+			} else {
+				id = parts[0]
+			}
+		} else if len(pos) > 1 {
+			return errors.New("usage: atlasctl keys revoke <keyID> [--tenant T]")
+		}
+		if id == "" {
+			return errors.New("key ID is required")
+		}
+		path := store.KeyPath(t, id)
+		obj, err := fsStore.Get(ctx, path)
+		if err != nil {
+			return err
+		}
+		if err := fsStore.Delete(ctx, path, obj.VersionID, mutationCtx(*by, "revoke virtual key "+id)); err != nil {
+			return err
+		}
+		fmt.Fprintf(stdout, "revoked key %s/%s\n", t, id)
+		return nil
+	case "list":
+		paths, err := fsStore.List(ctx, "keys/")
+		if err != nil {
+			return err
+		}
+		var keys []domain.VirtualKey
+		for _, p := range paths {
+			var k domain.VirtualKey
+			if _, err := store.GetYAML(ctx, fsStore, p, &k); err != nil {
+				return err
+			}
+			if *tenant != "" && k.Tenant != *tenant && *tenant != "default" {
+				continue
+			}
+			keys = append(keys, k)
+		}
+		if *format == "json" {
+			return writeJSON(stdout, keys)
+		}
+		for _, k := range keys {
+			fmt.Fprintf(stdout, "%s/%s\tpartition=%s\tenabled=%t\trpm=%d\ttpm=%d\n", k.Tenant, k.KeyID, k.Partition, k.Enabled, k.RPMLimit, k.TPMLimit)
+		}
+		return nil
+	default:
+		return fmt.Errorf("unknown keys subcommand %q", sub)
+	}
+}
+
+func splitCSV(raw string) []string {
+	var out []string
+	for _, part := range strings.Split(raw, ",") {
+		if v := strings.TrimSpace(part); v != "" {
+			out = append(out, v)
+		}
+	}
+	return out
 }
 
 func uniqueStrings(in []string) []string {

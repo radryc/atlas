@@ -470,7 +470,7 @@ func (k VirtualKey) Validate() error {
 	if len(k.AllowedPoolSets) == 0 {
 		v.add("allowedPoolSets must not be empty")
 	}
-	if k.RPMLimit < 0 || k.TPMLimit < 0 || k.DailyBudgetUSD < 0 || k.MonthlyBudgetUSD < 0 {
+	if k.RPMLimit < 0 || k.TPMLimit < 0 || k.MaxConcurrency < 0 || k.DailyBudgetUSD < 0 || k.MonthlyBudgetUSD < 0 {
 		v.add("limits and budgets must be non-negative")
 	}
 	return v.err()

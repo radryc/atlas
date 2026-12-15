@@ -199,6 +199,7 @@ type VirtualKey struct {
 	AllowedModels    []string `yaml:"allowedModels" json:"allowedModels"`
 	RPMLimit         int64    `yaml:"rpmLimit" json:"rpmLimit"`
 	TPMLimit         int64    `yaml:"tpmLimit" json:"tpmLimit"`
+	MaxConcurrency   int      `yaml:"maxConcurrency,omitempty" json:"maxConcurrency,omitempty"`
 	DailyBudgetUSD   float64  `yaml:"dailyBudgetUsd" json:"dailyBudgetUsd"`
 	MonthlyBudgetUSD float64  `yaml:"monthlyBudgetUsd" json:"monthlyBudgetUsd"`
 	Enabled          bool     `yaml:"enabled" json:"enabled"`
