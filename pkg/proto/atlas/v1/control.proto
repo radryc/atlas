@@ -1,0 +1,142 @@
+syntax = "proto3";
+
+package atlas.v1;
+
+option go_package = "github.com/radryc/atlas/pkg/proto/atlas/v1;atlasv1";
+
+import "google/protobuf/timestamp.proto";
+
+// AtlasControl is the gRPC contract between atlasd and atlas-agent /
+// atlas-gateway. It is intended to run over tlsx mTLS in Phase 1+.
+service AtlasControl {
+  // ReportSupply is a bidirectional stream: agents send heartbeats/supply
+  // snapshots and receive placement plans whenever they change.
+  rpc ReportSupply(stream SupplySnapshot) returns (stream PlacementPlan);
+
+  // ReportGatewayUsage streams token/rate-limit events from atlas-gateway and
+  // receives updated API pool weights and cooldowns.
+  rpc ReportGatewayUsage(stream GatewayUsageBatch) returns (stream APIPoolPlan);
+
+  // AckPlan reports the local application result of a placement plan.
+  rpc AckPlan(PlanAck) returns (AckResponse);
+}
+
+message WorkloadSupply {
+  string tenant = 1;
+  string partition = 2;
+  string service = 3;
+  int32 desired_replicas = 4;
+  int32 ready_replicas = 5;
+  int32 pending_replicas = 6;
+  int32 max_pending_age_sec = 7;
+  repeated string observed_releases = 8;
+  double avg_cpu_utilization = 9;
+  double avg_mem_utilization = 10;
+  double p99_latency_ms = 11;
+  double error_5xx_rate = 12;
+  double error_429_rate = 13;
+  int64 queue_depth = 14;
+}
+
+message SupplySnapshot {
+  string pool = 1;
+  string cluster_name = 2;
+  google.protobuf.Timestamp observed_at = 3;
+  int64 allocatable_cpu_millicores = 4;
+  int64 requested_cpu_millicores = 5;
+  int64 allocatable_mem_bytes = 6;
+  int64 requested_mem_bytes = 7;
+  int32 allocatable_accel = 8;
+  int32 requested_accel = 9;
+  repeated string stockout_signals = 10;
+  int32 preemption_notices = 11;
+  map<string, double> measured_rtt_from_home_ms = 12;
+  repeated WorkloadSupply workloads = 13;
+}
+
+message PoolAllocation {
+  string pool = 1;
+  int32 target_replicas = 2;
+  int32 traffic_weight = 3;
+  string state = 4;
+  double est_hourly_usd = 5;
+}
+
+message CandidateScore {
+  string pool = 1;
+  bool accepted = 2;
+  string rejection_reason = 3;
+  string rejection_detail = 4;
+  double compute_cost_usd = 5;
+  double egress_cost_usd = 6;
+  double rtt_penalty = 7;
+  double cold_start_penalty = 8;
+  double commitment_bonus = 9;
+  double total_score = 10;
+}
+
+message DecisionTrace {
+  int64 epoch = 1;
+  google.protobuf.Timestamp timestamp = 2;
+  string trigger = 3;
+  string expected_release = 4;
+  double estimated_spend_usd = 5;
+  repeated CandidateScore candidates = 6;
+  string summary = 7;
+}
+
+message PlacementPlan {
+  int64 epoch = 1;
+  string workload_key = 2;
+  google.protobuf.Timestamp generated_at = 3;
+  google.protobuf.Timestamp dwell_until = 4;
+  string state = 5;
+  repeated PoolAllocation allocations = 6;
+  DecisionTrace trace = 7;
+}
+
+enum AckStatus {
+  ACK_STATUS_UNSPECIFIED = 0;
+  APPLIED = 1;
+  READY_GATED = 2;
+  REJECTED_STALE_EPOCH = 3;
+  ERROR = 4;
+}
+
+message PlanAck {
+  int64 epoch = 1;
+  string workload_key = 2;
+  AckStatus status = 3;
+  string message = 4;
+  string agent_id = 5;
+}
+
+message AckResponse {
+  bool accepted = 1;
+  int64 current_epoch = 2;
+  string message = 3;
+}
+
+message GatewayUsage {
+  string key_id = 1;
+  string tenant = 2;
+  string partition = 3;
+  string pool = 4;
+  string model = 5;
+  int64 input_tokens = 6;
+  int64 output_tokens = 7;
+  double cost_usd = 8;
+  int32 status_code = 9;
+  google.protobuf.Timestamp timestamp = 10;
+}
+
+message GatewayUsageBatch {
+  string gateway_id = 1;
+  repeated GatewayUsage usage = 2;
+}
+
+message APIPoolPlan {
+  int64 epoch = 1;
+  repeated PoolAllocation allocations = 2;
+  repeated string cooldown_pools = 3;
+}
