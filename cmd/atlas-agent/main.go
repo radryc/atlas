@@ -99,6 +99,25 @@ func run() error {
 	}
 	planCache := store.NewPlanCache(planCachePath)
 
+	// Phase 4 v2: peer-to-peer supply gossip fallback (optional).
+	var gossipNode *agent.GossipNode
+	if gossipListen := strings.TrimSpace(os.Getenv("ATLAS_GOSSIP_LISTEN")); gossipListen != "" {
+		gossipNode = agent.NewGossipNode(clusterName+"/"+pool, splitCSV(os.Getenv("ATLAS_GOSSIP_PEERS")))
+		gossipNode.Token = os.Getenv("ATLAS_GOSSIP_TOKEN")
+		gossipSrv := &http.Server{Addr: gossipListen, Handler: gossipNode.Handler(), ReadHeaderTimeout: 5 * time.Second}
+		go func() {
+			log.Printf("atlas-agent: gossip listener on %s (%d peers)", gossipListen, len(gossipNode.Peers))
+			if err := gossipSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				log.Printf("atlas-agent: gossip server: %v", err)
+			}
+		}()
+		defer func() {
+			sctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			_ = gossipSrv.Shutdown(sctx)
+		}()
+	}
+
 	// Health endpoint.
 	healthAddr := envOr("ATLAS_AGENT_HEALTH_LISTEN", ":8091")
 	healthSrv := &http.Server{Addr: healthAddr, ReadHeaderTimeout: 5 * time.Second}
@@ -144,6 +163,7 @@ func run() error {
 			continue
 		}
 		ag := agent.New(cfg, source, stream, scaler, routeReconciler, planCache)
+		ag.Gossip = gossipNode
 		errCh := make(chan error, 2)
 		go func() {
 			ticker := time.NewTicker(supplyInterval)
@@ -152,6 +172,9 @@ func run() error {
 				if err := ag.PushSupply(ctx); err != nil {
 					errCh <- err
 					return
+				}
+				if gossipNode != nil {
+					_ = gossipNode.BroadcastLocal(ctx)
 				}
 				select {
 				case <-ctx.Done():

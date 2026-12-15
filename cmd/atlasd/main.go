@@ -17,6 +17,7 @@ import (
 	"github.com/radryc/atlas/internal/api"
 	"github.com/radryc/atlas/internal/control"
 	"github.com/radryc/atlas/internal/guard"
+	"github.com/radryc/atlas/internal/replication"
 	"github.com/radryc/atlas/internal/store"
 	"github.com/radryc/atlas/internal/supply"
 	"github.com/radryc/atlas/internal/telemetry"
@@ -60,6 +61,24 @@ func run() error {
 	st := store.NewFS(storeRoot)
 	ctrl := control.New(st)
 	ctrl.Metrics = metrics
+	// Phase 4 HA: leased regional leadership per P2-30.
+	if region := strings.TrimSpace(os.Getenv("ATLAS_REGION")); region != "" || strings.EqualFold(os.Getenv("ATLAS_HA_MODE"), "active-active") {
+		holder, _ := os.Hostname()
+		if holder == "" {
+			holder = region
+		}
+		holder += "/" + region
+		leaseTTL := durationEnv("ATLAS_LEASE_TTL", 15*time.Second)
+		ctrl.Lease = store.NewLeaseManager(st, holder, region, leaseTTL)
+		log.Printf("atlasd: HA lease ownership enabled holder=%s region=%s ttl=%s", holder, region, leaseTTL)
+	}
+	// Phase 4: optional /atlas/v1 state mirroring to a peer region root.
+	replicaDir := strings.TrimSpace(os.Getenv("ATLAS_REPLICA_DIR"))
+	var replicator *replication.Replicator
+	if replicaDir != "" {
+		replicator = replication.NewReplicator(st, store.NewFS(replicaDir))
+		log.Printf("atlasd: /atlas/v1 replication mirror enabled dir=%s", replicaDir)
+	}
 	if doctorURL := strings.TrimSpace(os.Getenv("ATLAS_DOCTOR_URL")); doctorURL != "" {
 		ctrl.Timeline = api.NewDoctorTimelineEmitter(doctorURL, os.Getenv("ATLAS_DOCTOR_TOKEN"))
 		ctrl.DownstreamChecker = &guard.DoctorDownstreamChecker{BaseURL: doctorURL, Token: os.Getenv("ATLAS_DOCTOR_TOKEN")}
@@ -129,6 +148,11 @@ func run() error {
 				refreshRates()
 				if _, err := ctrl.ReconcileAll(ctx); err != nil {
 					log.Printf("atlasd: reconcile failed: %v", err)
+				}
+				if replicator != nil {
+					if _, err := replicator.SyncOnce(ctx); err != nil {
+						log.Printf("atlasd: replication sync failed: %v", err)
+					}
 				}
 			}
 		}

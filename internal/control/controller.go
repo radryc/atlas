@@ -43,6 +43,7 @@ type Controller struct {
 	Metrics           *telemetry.Metrics
 	Timeline          TimelineEmitter
 	DownstreamChecker guard.DownstreamChecker
+	Lease             *store.LeaseManager
 
 	// Gateway cooldows and usage (Phase 2).
 	gatewayMu sync.RWMutex
@@ -264,6 +265,15 @@ func (c *Controller) LoadDrains(ctx context.Context, now time.Time) (map[string]
 func (c *Controller) ReconcileAll(ctx context.Context) ([]domain.PlacementPlan, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
+	}
+	if c.Lease != nil {
+		leader, err := c.Lease.AcquireOrRenew(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("leader lease: %w", err)
+		}
+		if !leader {
+			return nil, nil
+		}
 	}
 	now := c.nowUTC()
 	resources, err := c.loadResources(ctx)

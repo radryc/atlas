@@ -74,6 +74,8 @@ type Agent struct {
 	cache   PlanCache
 	now     func() time.Time
 	watcher *supply.StockoutWatcher
+	// Gossip optionally shares supply snapshots with peer clusters for fallback.
+	Gossip *GossipNode
 
 	mu         sync.Mutex
 	lastPlan   *domain.PlacementPlan
@@ -167,6 +169,9 @@ func (a *Agent) Snapshot(ctx context.Context) (domain.SupplySnapshot, error) {
 		if !found {
 			snap.StockoutSignals = append(snap.StockoutSignals, "STOCKOUT_COOLDOWN_ACTIVE")
 		}
+	}
+	if a.Gossip != nil {
+		a.Gossip.UpdateLocal(snap)
 	}
 	return snap, nil
 }
