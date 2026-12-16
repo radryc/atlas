@@ -12,9 +12,11 @@ loop separated from Guardian's audited slow loop.
   optional `/atlas/v1` region replication mirror, Doctor timeline emitter.
 - `atlas-agent` — per-cluster daemon: supply snapshots (Nodes/Pods/Metrics/
   NodeClaim/events/RTT), monotonic epoch plan application, Deployment scaling,
-  Tier-1 Envoy `HTTPRoute`/`Backend`/`BackendTLSPolicy` reconciliation with
-  `X-Strata-Atlas-Hop: 1` loop prevention, fail-static local cache, and optional
-  peer gossip fallback.
+  optional Tier-1 Envoy `HTTPRoute`/`Backend`/`BackendTLSPolicy` reconciliation
+  (only when `ATLAS_GATEWAY_NAME` is set) with `X-Strata-Atlas-Hop: 1` loop
+  prevention, fail-static local cache, and optional peer gossip fallback.
+  `atlasd`, the agent's scaling/fail-static path, `atlas-gateway`, `atlasctl`
+  and the Doctor UI proxy do not require Envoy Gateway or LB-Edge.
 - `atlas-gateway` — L7 API/LLM proxy: virtual keys, RPM/TPM/concurrency/USD
   limits, provider adapters (OpenAI, Anthropic, Gemini, OpenAI-compatible),
   SSE token accounting, and pre-flush 429/502/503 failover.
@@ -45,7 +47,9 @@ go build ./cmd/atlasctl
 
 ## Storage layout
 
-Durable state lives under MonoFS `/atlas/v1/`:
+Durable state lives under MonoFS `/atlas/v1/` via the live MonoFS gRPC
+GuardianPath CAS API (`ATLAS_MONOFS_ROUTER` + `ATLAS_MONOFS_TOKEN`), with a
+MonoFS-layout filesystem/PVC backend as local fallback:
 
 ```
 pools/ poolsets/ rates/ commitments/ workloads/ plans/ decisions/ keys/
@@ -54,7 +58,10 @@ drains/ freeze.yaml .lease/atlasd-leader.json
 
 All writes use `versionID` CAS and record `MutationContext` audit entries.
 `atlas-agent` and `atlas-gateway` keep a fail-static local plan/routing cache
-and reject stale epochs.
+and reject stale epochs. A remote-cluster agent can point at a primary
+`atlasd` with `atlas.atlasdAddr` (Helm) / `ATLAS_ATLASD_ADDR`, and `atlasd` can
+mirror `/atlas/v1` to a peer region's MonoFS router with
+`ATLAS_REPLICA_MONOFS_ROUTER`.
 
 ## Endpoints
 
@@ -65,5 +72,11 @@ and reject stale epochs.
 - `atlas-gateway`: `/healthz`, `/readyz`, provider proxy paths (e.g.
   `/v1/chat/completions`, `/v1/messages`) authenticated with `Authorization:
   Bearer sk-strata-...`.
-- `doctor-query`: `/v1/cost/rates` (per-pool amortized effective rates) and
-  `/v1/atlas/events` (Atlas decision timeline).
+- `doctor-query`: `/v1/cost/rates` (per-pool amortized effective rates),
+  `/v1/atlas/events` (Atlas decision timeline), and `/v1/atlas/*` proxy to
+  atlasd used by the Doctor UI **Atlas Capacity** page (pools, placement
+  explain, simulation, freeze/drain).
+
+## Post-Quantum TLS & mTLS (`STRATA_TLS_*`, `STRATA_TLS_PQC`)
+
+`atlasd`, `atlas-agent`, `atlas-gateway`, and the MonoFS `/atlas/v1` store client implement Strata's shared `STRATA_TLS_*` and `STRATA_TLS_PQC` contract (`internal/tlsconfig` + `monofs/pkg/pqtls`). When TLS is enabled (`STRATA_TLS_MODE=optional|required`), Atlas enforces TLS 1.3 with hybrid **ML-KEM** key exchange (`X25519MLKEM768`, `SecP256r1MLKEM768`, `SecP384r1MLKEM1024`) by default (`STRATA_TLS_PQC=preferred`), and rejects classical-only handshakes when `STRATA_TLS_PQC=required`.

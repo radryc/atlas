@@ -11,6 +11,7 @@ import (
 
 	"github.com/radryc/atlas/internal/domain"
 	atlasv1 "github.com/radryc/atlas/pkg/proto/atlas/v1"
+	"github.com/radryc/monofs/pkg/pqtls"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
@@ -101,7 +102,7 @@ func buildClientTLS(cfg GRPCConfig) (*tls.Config, error) {
 			return errors.New("agent: peer SPIFFE ID not allowed")
 		}
 	}
-	return tlsCfg, nil
+	return pqtls.Apply(tlsCfg)
 }
 
 func (s *GRPCStream) Close() error {

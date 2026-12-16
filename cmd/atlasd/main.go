@@ -3,6 +3,7 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"log"
@@ -21,8 +22,10 @@ import (
 	"github.com/radryc/atlas/internal/store"
 	"github.com/radryc/atlas/internal/supply"
 	"github.com/radryc/atlas/internal/telemetry"
+	"github.com/radryc/atlas/internal/tlsconfig"
 	atlasv1 "github.com/radryc/atlas/pkg/proto/atlas/v1"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials"
 )
 
 func main() {
@@ -58,7 +61,11 @@ func run() error {
 	}()
 	metrics, _ := telemetry.NewMetrics()
 
-	st := store.NewFS(storeRoot)
+	st, closeStore, err := store.OpenFromEnv(storeRoot)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = closeStore() }()
 	ctrl := control.New(st)
 	ctrl.Metrics = metrics
 	// Phase 4 HA: leased regional leadership per P2-30.
@@ -72,16 +79,38 @@ func run() error {
 		ctrl.Lease = store.NewLeaseManager(st, holder, region, leaseTTL)
 		log.Printf("atlasd: HA lease ownership enabled holder=%s region=%s ttl=%s", holder, region, leaseTTL)
 	}
-	// Phase 4: optional /atlas/v1 state mirroring to a peer region root.
+	// Phase 4: optional /atlas/v1 state mirroring to a peer region store
+	// (filesystem root or a second MonoFS router for cross-region mirroring).
 	replicaDir := strings.TrimSpace(os.Getenv("ATLAS_REPLICA_DIR"))
+	replicaRouter := strings.TrimSpace(os.Getenv("ATLAS_REPLICA_MONOFS_ROUTER"))
 	var replicator *replication.Replicator
-	if replicaDir != "" {
+	if replicaRouter != "" {
+		repToken := firstNonEmptyEnv("ATLAS_REPLICA_MONOFS_TOKEN", "ATLAS_MONOFS_TOKEN", "MONOFS_TOKEN")
+		repStore, repErr := store.NewMonoFSStore(ctx, store.MonoFSConfig{
+			RouterAddr: replicaRouter,
+			Token:      repToken,
+			Insecure:   store.EnvBool("ATLAS_REPLICA_MONOFS_ALLOW_PLAINTEXT") || store.EnvBool("ATLAS_MONOFS_ALLOW_PLAINTEXT"),
+			CAFile:     store.FirstEnv("ATLAS_REPLICA_MONOFS_TLS_CA_FILE", "ATLAS_MONOFS_TLS_CA_FILE"),
+			CertFile:   store.FirstEnv("ATLAS_REPLICA_MONOFS_TLS_CLIENT_CERT_FILE", "ATLAS_MONOFS_TLS_CLIENT_CERT_FILE"),
+			KeyFile:    store.FirstEnv("ATLAS_REPLICA_MONOFS_TLS_CLIENT_KEY_FILE", "ATLAS_MONOFS_TLS_CLIENT_KEY_FILE"),
+			ServerName: store.FirstEnv("ATLAS_REPLICA_MONOFS_TLS_SERVER_NAME", "ATLAS_MONOFS_TLS_SERVER_NAME"),
+		})
+		if repErr != nil {
+			return repErr
+		}
+		defer func() { _ = repStore.Close() }()
+		replicator = replication.NewReplicator(st, repStore)
+		log.Printf("atlasd: /atlas/v1 replication mirror enabled router=%s", replicaRouter)
+	} else if replicaDir != "" {
 		replicator = replication.NewReplicator(st, store.NewFS(replicaDir))
 		log.Printf("atlasd: /atlas/v1 replication mirror enabled dir=%s", replicaDir)
 	}
 	if doctorURL := strings.TrimSpace(os.Getenv("ATLAS_DOCTOR_URL")); doctorURL != "" {
 		ctrl.Timeline = api.NewDoctorTimelineEmitter(doctorURL, os.Getenv("ATLAS_DOCTOR_TOKEN"))
-		ctrl.DownstreamChecker = &guard.DoctorDownstreamChecker{BaseURL: doctorURL, Token: os.Getenv("ATLAS_DOCTOR_TOKEN")}
+		// Phase 3 joins gate is dark-shipped behind ATLAS_JOINS_GATE=false.
+		if strings.EqualFold(os.Getenv("ATLAS_JOINS_GATE"), "true") {
+			ctrl.DownstreamChecker = &guard.DoctorDownstreamChecker{BaseURL: doctorURL, Token: os.Getenv("ATLAS_DOCTOR_TOKEN")}
+		}
 	}
 
 	auth, err := buildAuthenticator(ctx)
@@ -91,28 +120,54 @@ func run() error {
 	server := api.NewServer(ctrl, auth)
 	server.Version = envOr("ATLAS_VERSION", "dev")
 
+	httpTLSCfg, httpTLSEnabled, err := tlsconfig.ServerTLSHTTP(
+		os.Getenv("ATLAS_TLS_CERT_FILE"),
+		os.Getenv("ATLAS_TLS_KEY_FILE"),
+		os.Getenv("ATLAS_TLS_CA_FILE"),
+		false,
+	)
+	if err != nil {
+		return err
+	}
+	grpcTLSCfg, grpcTLSEnabled, err := tlsconfig.ServerTLS(
+		os.Getenv("ATLAS_TLS_CERT_FILE"),
+		os.Getenv("ATLAS_TLS_KEY_FILE"),
+		os.Getenv("ATLAS_TLS_CA_FILE"),
+		false,
+	)
+	if err != nil {
+		return err
+	}
+
 	httpSrv := &http.Server{Addr: httpAddr, Handler: server.Handler(), ReadHeaderTimeout: 10 * time.Second}
 	httpListener, err := net.Listen("tcp", httpAddr)
 	if err != nil {
 		return err
+	}
+	if httpTLSEnabled {
+		httpListener = tls.NewListener(httpListener, httpTLSCfg)
 	}
 	grpcListener, err := net.Listen("tcp", grpcAddr)
 	if err != nil {
 		_ = httpListener.Close()
 		return err
 	}
-	grpcSrv := grpc.NewServer()
+	var grpcOpts []grpc.ServerOption
+	if grpcTLSEnabled {
+		grpcOpts = append(grpcOpts, grpc.Creds(credentials.NewTLS(grpcTLSCfg)))
+	}
+	grpcSrv := grpc.NewServer(grpcOpts...)
 	atlasv1.RegisterAtlasControlServer(grpcSrv, api.NewGRPCServer(ctrl))
 
 	errCh := make(chan error, 3)
 	go func() {
-		log.Printf("atlasd: HTTP API listening on %s", httpAddr)
+		log.Printf("atlasd: HTTP API listening on %s (tls=%v)", httpAddr, httpTLSEnabled)
 		if err := httpSrv.Serve(httpListener); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errCh <- err
 		}
 	}()
 	go func() {
-		log.Printf("atlasd: gRPC AtlasControl listening on %s", grpcAddr)
+		log.Printf("atlasd: gRPC AtlasControl listening on %s (tls=%v)", grpcAddr, grpcTLSEnabled)
 		if err := grpcSrv.Serve(grpcListener); err != nil {
 			errCh <- err
 		}
@@ -170,7 +225,18 @@ func run() error {
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	_ = httpSrv.Shutdown(shutdownCtx)
-	grpcSrv.GracefulStop()
+	// Agent supply streams are long-lived; do not block pod termination waiting
+	// for them. Give in-flight unary RPCs a brief graceful window, then stop.
+	stopped := make(chan struct{})
+	go func() {
+		grpcSrv.GracefulStop()
+		close(stopped)
+	}()
+	select {
+	case <-stopped:
+	case <-time.After(2 * time.Second):
+		grpcSrv.Stop()
+	}
 	return nil
 }
 
@@ -195,6 +261,15 @@ func buildAuthenticator(ctx context.Context) (api.Authenticator, error) {
 		}}, nil
 	}
 	return api.StaticAuthenticator{Tokens: map[string]api.Principal{}}, nil
+}
+
+func firstNonEmptyEnv(keys ...string) string {
+	for _, key := range keys {
+		if v := strings.TrimSpace(os.Getenv(key)); v != "" {
+			return v
+		}
+	}
+	return ""
 }
 
 func envOr(key, def string) string {

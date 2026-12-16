@@ -106,18 +106,35 @@ func TestControllerReconcilePublishAndAudit(t *testing.T) {
 		t.Fatalf("GetPlan = %+v err=%v", stored, err)
 	}
 
-	// Second reconcile increments epoch monotonically.
+	// Unchanged steady reconcile must not bump the epoch, persist a duplicate
+	// decision, or publish another identical plan.
 	plans, err = ctrl.ReconcileAll(ctx)
-	if err != nil || len(plans) != 1 || plans[0].Epoch != 2 {
-		t.Fatalf("second reconcile = %+v err=%v", plans, err)
+	if err != nil || len(plans) != 1 || plans[0].Epoch != 1 {
+		t.Fatalf("unchanged reconcile = %+v err=%v", plans, err)
 	}
-	// Freeze state yields FROZEN_GUARDRAIL.
+	select {
+	case got := <-ch:
+		t.Fatalf("unchanged reconcile published duplicate plan: %+v", got)
+	default:
+	}
+	if _, err := st.Get(ctx, store.DecisionPath("acme", "prod", "checkout", "2026-12-15", 2)); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("unchanged reconcile persisted epoch 2 decision: %v", err)
+	}
+	// Freeze state is a real decision change and advances the epoch.
 	if _, err := store.PutYAML(ctx, st, store.FreezePath, domain.FreezeState{Global: true, Reason: "release", CreatedAt: now}, "", store.MutationContext{PrincipalID: "test", Reason: "freeze"}); err != nil {
 		t.Fatal(err)
 	}
 	plans, err = ctrl.ReconcileAll(ctx)
-	if err != nil || len(plans) != 1 || plans[0].State != domain.PlacementStateFrozenGuardrail || plans[0].Trace.Trigger != "guardrail_freeze" {
+	if err != nil || len(plans) != 1 || plans[0].Epoch != 2 || plans[0].State != domain.PlacementStateFrozenGuardrail || plans[0].Trace.Trigger != "guardrail_freeze" {
 		t.Fatalf("frozen reconcile = %+v err=%v", plans, err)
+	}
+	select {
+	case got := <-ch:
+		if got.Epoch != 2 || got.State != domain.PlacementStateFrozenGuardrail {
+			t.Fatalf("published frozen plan = %+v", got)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("changed plan was not published")
 	}
 }
 

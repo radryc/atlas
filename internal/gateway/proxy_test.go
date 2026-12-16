@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -380,4 +381,136 @@ func TestGatewayJSONUsageAndNoProvider(t *testing.T) {
 func (g *Gateway) withReporter(r UsageReporter) *Gateway {
 	g.Reporter = r
 	return g
+}
+
+func TestGatewayPoolSetACLPoolLimitsAndAPIPoolPlan(t *testing.T) {
+	var hitsA, hitsB atomic.Int32
+	srvA := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hitsA.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"usage":{"prompt_tokens":1,"completion_tokens":1}}`))
+	}))
+	defer srvA.Close()
+	srvB := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hitsB.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"usage":{"prompt_tokens":1,"completion_tokens":1}}`))
+	}))
+	defer srvB.Close()
+	now := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC)
+	key := testKey("sk-acl", "acme", "prod")
+	key.AllowedPoolSets = []string{"set-a"}
+	key.AllowedModels = []string{"m"}
+	gw := NewGateway(StaticKeyResolver{Keys: []domain.VirtualKey{key}}, []ProviderPool{
+		{Name: "pool-a", Provider: "openai", BaseURL: srvA.URL, APIKey: "a", Models: []string{"m"}, PoolSets: []string{"set-a"}, RPMLimit: 1},
+		{Name: "pool-b", Provider: "openai", BaseURL: srvB.URL, APIKey: "b", Models: []string{"m"}, PoolSets: []string{"set-b"}},
+	})
+	gw.Now = func() time.Time { return now }
+	do := func() *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"m"}`))
+		req.Header.Set("Authorization", "Bearer sk-acl")
+		rec := httptest.NewRecorder()
+		gw.ServeHTTP(rec, req)
+		return rec
+	}
+	// Allowed pool only: pool-b is filtered by key.AllowedPoolSets.
+	if rec := do(); rec.Code != http.StatusOK {
+		t.Fatalf("first request = %d body=%s", rec.Code, rec.Body.String())
+	}
+	if hitsA.Load() != 1 || hitsB.Load() != 0 {
+		t.Fatalf("poolset ACL failed: A=%d B=%d", hitsA.Load(), hitsB.Load())
+	}
+	// Pool-a RPM limit (1) rejects the next request with 429.
+	if rec := do(); rec.Code != http.StatusTooManyRequests || !strings.Contains(rec.Body.String(), "RPM limit") {
+		t.Fatalf("pool RPM limit = %d body=%s", rec.Code, rec.Body.String())
+	}
+	// APIPoolPlan switches weight to pool-b and applies cooldown; but the key
+	// ACL still permits only set-a, so all pools are filtered out (503).
+	if err := gw.ApplyAPIPoolPlan(1, []domain.PoolAllocation{
+		{Pool: "pool-a", TargetReplicas: 0, TrafficWeight: 0},
+		{Pool: "pool-b", TargetReplicas: 1, TrafficWeight: 10000},
+	}, []string{"pool-a"}); err != nil {
+		t.Fatalf("ApplyAPIPoolPlan: %v", err)
+	}
+	if err := gw.ApplyAPIPoolPlan(1, nil, nil); err != ErrStaleAPIPoolPlan {
+		t.Fatalf("stale API plan err = %v", err)
+	}
+	// Expand key ACL to set-b via a separate key and verify weight/cooldown update.
+	key2 := testKey("sk-b", "acme", "prod")
+	key2.AllowedPoolSets = []string{"set-b"}
+	key2.AllowedModels = []string{"m"}
+	gw.Keys = StaticKeyResolver{Keys: []domain.VirtualKey{key, key2}}
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"m"}`))
+	req.Header.Set("Authorization", "Bearer sk-b")
+	rec := httptest.NewRecorder()
+	gw.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || hitsB.Load() != 1 {
+		t.Fatalf("API plan weighted routing failed: %d hitsB=%d body=%s", rec.Code, hitsB.Load(), rec.Body.String())
+	}
+}
+
+func TestAsyncReporterRequeuesFailedBatch(t *testing.T) {
+	var calls atomic.Int32
+	var got []UsageEvent
+	rep := NewAsyncReporter(func(_ context.Context, batch []UsageEvent) error {
+		if calls.Add(1) == 1 {
+			return errors.New("atlasd down")
+		}
+		got = append(got, batch...)
+		return nil
+	}, 2)
+	ctx := context.Background()
+	if err := rep.ReportUsage(ctx, UsageEvent{Pool: "a"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := rep.ReportUsage(ctx, UsageEvent{Pool: "b"}); err == nil {
+		t.Fatal("expected failed flush error")
+	}
+	if err := rep.Flush(ctx); err != nil {
+		t.Fatalf("requeued flush: %v", err)
+	}
+	if len(got) != 2 || got[0].Pool != "a" || got[1].Pool != "b" {
+		t.Fatalf("requeued events = %+v", got)
+	}
+}
+
+func TestGatewayPoolConcurrencyLimitAndTPM(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-started:
+		default:
+			close(started)
+		}
+		<-release
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"usage":{"prompt_tokens":1,"completion_tokens":1}}`))
+	}))
+	defer srv.Close()
+	key := testKey("sk-pool", "acme", "prod")
+	key.AllowedModels = []string{"m"}
+	gw := NewGateway(StaticKeyResolver{Keys: []domain.VirtualKey{key}}, []ProviderPool{
+		{Name: "p", Provider: "openai", BaseURL: srv.URL, APIKey: "k", Models: []string{"m"}, MaxConcurrency: 1},
+	})
+	done := make(chan int)
+	go func() {
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"m"}`))
+		req.Header.Set("Authorization", "Bearer sk-pool")
+		rec := httptest.NewRecorder()
+		gw.ServeHTTP(rec, req)
+		done <- rec.Code
+	}()
+	<-started
+	req2 := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"m"}`))
+	req2.Header.Set("Authorization", "Bearer sk-pool")
+	rec2 := httptest.NewRecorder()
+	gw.ServeHTTP(rec2, req2)
+	if rec2.Code != http.StatusTooManyRequests {
+		t.Fatalf("pool concurrency limit status = %d body=%s", rec2.Code, rec2.Body.String())
+	}
+	close(release)
+	if code := <-done; code != http.StatusOK {
+		t.Fatalf("first request = %d", code)
+	}
 }

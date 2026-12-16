@@ -183,7 +183,11 @@ func cmdPools(args []string, stdout io.Writer) error {
 		return err
 	}
 	ctx := context.Background()
-	fsStore := store.NewFS(*storeDir)
+	fsStore, closeStore, err := store.OpenFromEnv(*storeDir)
+	if err != nil {
+		return err
+	}
+	defer closeStore()
 	switch sub {
 	case "list":
 		paths, err := fsStore.List(ctx, "pools/")
@@ -272,7 +276,11 @@ func loadPlan(opts planLoadOptions) (*domain.PlacementPlan, error) {
 		return &plan, nil
 	}
 	ctx := context.Background()
-	fsStore := store.NewFS(opts.store)
+	fsStore, closeStore, err := store.OpenFromEnv(opts.store)
+	if err != nil {
+		return nil, err
+	}
+	defer closeStore()
 	// If we have a full lookup key from the caller, try store first.
 	if opts.partition != "" && opts.service != "" {
 		planPath := store.PlanPath(opts.tenant, opts.partition, opts.service)
@@ -302,7 +310,7 @@ func loadPlan(opts planLoadOptions) (*domain.PlacementPlan, error) {
 	return plan, nil
 }
 
-func loadDecisionByEpoch(ctx context.Context, s *store.FSStore, tenant, partition, service string, epoch int64) (*domain.PlacementPlan, error) {
+func loadDecisionByEpoch(ctx context.Context, s store.Store, tenant, partition, service string, epoch int64) (*domain.PlacementPlan, error) {
 	prefix := filepath.ToSlash(filepath.Join("decisions", tenant, partition, service))
 	paths, err := s.List(ctx, prefix)
 	if err != nil {
@@ -520,7 +528,11 @@ func cmdDrain(args []string, stdout io.Writer) error {
 		return err
 	}
 	ctx := context.Background()
-	fsStore := store.NewFS(*storeDir)
+	fsStore, closeStore, err := store.OpenFromEnv(*storeDir)
+	if err != nil {
+		return err
+	}
+	defer closeStore()
 	expected := ""
 	obj, err := fsStore.Get(ctx, store.DrainPath(pos[0]))
 	if err == nil {
@@ -550,7 +562,11 @@ func cmdRestore(args []string, stdout io.Writer) error {
 		return errors.New("usage: atlasctl restore <pool>")
 	}
 	ctx := context.Background()
-	fsStore := store.NewFS(*storeDir)
+	fsStore, closeStore, err := store.OpenFromEnv(*storeDir)
+	if err != nil {
+		return err
+	}
+	defer closeStore()
 	obj, err := fsStore.Get(ctx, store.DrainPath(pos[0]))
 	if err != nil {
 		return err
@@ -562,7 +578,7 @@ func cmdRestore(args []string, stdout io.Writer) error {
 	return nil
 }
 
-func loadFreeze(ctx context.Context, s *store.FSStore) (domain.FreezeState, string, error) {
+func loadFreeze(ctx context.Context, s store.Store) (domain.FreezeState, string, error) {
 	var state domain.FreezeState
 	obj, err := store.GetYAML(ctx, s, store.FreezePath, &state)
 	if err != nil {
@@ -593,7 +609,11 @@ func cmdFreeze(args []string, stdout io.Writer) error {
 		return errors.New("--reason is required")
 	}
 	ctx := context.Background()
-	fsStore := store.NewFS(*storeDir)
+	fsStore, closeStore, err := store.OpenFromEnv(*storeDir)
+	if err != nil {
+		return err
+	}
+	defer closeStore()
 	state, expected, err := loadFreeze(ctx, fsStore)
 	if err != nil {
 		return err
@@ -636,7 +656,11 @@ func cmdUnfreeze(args []string, stdout io.Writer) error {
 		return errors.New("usage: atlasctl unfreeze [--partition P]...")
 	}
 	ctx := context.Background()
-	fsStore := store.NewFS(*storeDir)
+	fsStore, closeStore, err := store.OpenFromEnv(*storeDir)
+	if err != nil {
+		return err
+	}
+	defer closeStore()
 	state, expected, err := loadFreeze(ctx, fsStore)
 	if err != nil {
 		return err
@@ -706,7 +730,11 @@ func cmdKeys(args []string, stdout io.Writer) error {
 		return err
 	}
 	ctx := context.Background()
-	fsStore := store.NewFS(*storeDir)
+	fsStore, closeStore, err := store.OpenFromEnv(*storeDir)
+	if err != nil {
+		return err
+	}
+	defer closeStore()
 	switch sub {
 	case "create":
 		if *tenant == "" || *partition == "" {

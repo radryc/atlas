@@ -141,7 +141,10 @@ type CapacityEvent struct {
 }
 
 func ClassifyEvent(ev CapacityEvent) (stockout bool, preemption bool) {
-	text := strings.ToLower(strings.Join([]string{ev.Kind, ev.Reason, ev.Message}, " "))
+	reason := strings.ToLower(strings.TrimSpace(ev.Reason))
+	kind := strings.ToLower(strings.TrimSpace(ev.Kind))
+	message := strings.ToLower(strings.TrimSpace(ev.Message))
+	text := strings.Join([]string{kind, reason, message}, " ")
 	if strings.Contains(text, "insufficientinstancecapacity") ||
 		strings.Contains(text, "insufficientcapacity") ||
 		strings.Contains(text, "insufficient capacity") ||
@@ -150,15 +153,24 @@ func ClassifyEvent(ev CapacityEvent) (stockout bool, preemption bool) {
 		(strings.Contains(text, "failedscheduling") && strings.Contains(text, "insufficient")) {
 		stockout = true
 	}
-	if strings.Contains(text, "spotinterruption") ||
-		strings.Contains(text, "spot interruption") ||
-		strings.Contains(text, "preempt") ||
-		strings.Contains(text, "tobedeleted") ||
-		strings.Contains(text, "terminating") ||
-		strings.Contains(text, "terminationnotice") ||
-		strings.Contains(text, "nodeclaimtermination") {
-		preemption = true
-	}
+	// Scheduler FailedScheduling messages routinely include
+	// "preemption: 0/1 nodes are available... Preemption is not helpful";
+	// that is not a spot preemption signal. Match event reasons or explicit
+	// preemption/termination statements instead of the bare word "preempt".
+	preemptionReason := reason == "preempted" || reason == "preempting" ||
+		reason == "spotinterruption" || reason == "nodeclaimtermination" ||
+		reason == "terminationnotice" || reason == "tobedeleted" ||
+		reason == "terminating"
+	preemption = preemptionReason ||
+		strings.Contains(reason, "spotinterruption") ||
+		strings.Contains(reason, "termination") ||
+		strings.Contains(message, "spot interruption") ||
+		strings.Contains(message, "spotinterruption") ||
+		strings.Contains(message, "tobedeleted") ||
+		strings.Contains(message, "terminationnotice") ||
+		strings.Contains(message, "nodeclaimtermination") ||
+		strings.Contains(message, "will be terminated") ||
+		strings.Contains(message, "preempted")
 	return stockout, preemption
 }
 

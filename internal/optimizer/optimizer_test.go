@@ -314,6 +314,45 @@ func TestScaleVelocityCapClampsTarget(t *testing.T) {
 	}
 }
 
+func TestHysteresisDoesNotBlockInitialAllocationOrScaling(t *testing.T) {
+	now := testNow()
+	// Previous plan from before this workload had any allocations.
+	sc := baseScenario()
+	sc.PreviousPlan = &domain.PlacementPlan{
+		Epoch:       1,
+		WorkloadKey: "acme/prod/checkout",
+		GeneratedAt: now.Add(-time.Minute),
+		DwellUntil:  now.Add(15 * time.Minute),
+		State:       domain.PlacementStateSteadyLocal,
+		Trace:       domain.DecisionTrace{Epoch: 1, Timestamp: now.Add(-time.Minute), Trigger: "steady"},
+	}
+	in, err := sc.ToInput()
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan, err := Optimize(in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(plan.Allocations) == 0 || allocationTarget(plan, "aws-reserved") == 0 {
+		t.Fatalf("initial allocation should not be blocked by hysteresis: %+v", plan.Allocations)
+	}
+
+	// Previous plan had a single home replica; desired supply now requests 10.
+	sc.PreviousPlan.Allocations = []domain.PoolAllocation{{Pool: "aws-reserved", TargetReplicas: 1, TrafficWeight: 10000, State: domain.PoolHealthy, EstHourlyUSD: 0.055}}
+	in, err = sc.ToInput()
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan, err = Optimize(in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if allocationTotal(plan.Allocations) <= 1 {
+		t.Fatalf("scale-up should not be blocked by hysteresis: %+v", plan.Allocations)
+	}
+}
+
 func TestHysteresisBlocksAndAllowsCostRebalance(t *testing.T) {
 	makeScenario := func(cheapVCPU float64) (*Scenario, domain.PlacementPlan) {
 		now := testNow()

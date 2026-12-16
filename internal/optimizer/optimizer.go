@@ -458,11 +458,20 @@ func Optimize(in Input) (domain.PlacementPlan, error) {
 		extra = "scale velocity cap clamped target changes"
 	}
 
-	// Stage 5 anti-thrash hysteresis for steady cost-only rebalancing.
+	// Stage 5 anti-thrash hysteresis for steady cost-only rebalancing. Only
+	// compare plans that both carry allocations for the same total target
+	// count: initial allocation from an empty plan and scale up/down changes
+	// are not cost-only rebalances and must not be rolled back.
+	prevAllocations := []domain.PoolAllocation(nil)
+	if in.PreviousPlan != nil {
+		prevAllocations = in.PreviousPlan.Allocations
+	}
 	if trigger == "steady" && in.PreviousPlan != nil &&
 		in.PreviousPlan.State != domain.PlacementStateFrozenGuardrail &&
 		in.PreviousPlan.State != domain.PlacementStateFailStatic &&
-		!sameAllocations(allocations, in.PreviousPlan.Allocations) {
+		len(prevAllocations) > 0 && len(allocations) > 0 &&
+		allocationTotal(prevAllocations) == allocationTotal(allocations) &&
+		!sameAllocations(allocations, prevAllocations) {
 		prevCost := in.PreviousPlan.EstimatedHourlyUSD()
 		savings := 0.0
 		if prevCost > 1e-12 {
@@ -830,6 +839,14 @@ func copyAllocations(in []domain.PoolAllocation) []domain.PoolAllocation {
 	out := make([]domain.PoolAllocation, len(in))
 	copy(out, in)
 	return out
+}
+
+func allocationTotal(in []domain.PoolAllocation) int {
+	total := 0
+	for _, a := range in {
+		total += a.TargetReplicas
+	}
+	return total
 }
 
 func sameAllocations(a, b []domain.PoolAllocation) bool {

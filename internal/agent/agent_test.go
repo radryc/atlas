@@ -99,7 +99,15 @@ func TestAgentHandlePlanScalingRouteAndMonotonicEpoch(t *testing.T) {
 		t.Fatalf("cache load = %+v err=%v", cached, err)
 	}
 
-	// Stale replay must be rejected before any mutation.
+	// Exact replay of the current decision is an idempotent no-op.
+	if err := ag.HandlePlan(context.Background(), validPlan(1, 4, 2, 6000, 4000)); err != nil {
+		t.Fatalf("idempotent replay: %v", err)
+	}
+	if len(scaler.calls) != 1 || len(routes.specs) != 1 {
+		t.Fatalf("idempotent replay mutated cluster: scaler=%d routes=%d", len(scaler.calls), len(routes.specs))
+	}
+
+	// Stale replay with a conflicting decision must be rejected before mutation.
 	if err := ag.HandlePlan(context.Background(), validPlan(1, 1, 5, 2000, 8000)); !errors.Is(err, store.ErrStaleEpoch) {
 		t.Fatalf("stale epoch error = %v", err)
 	}
@@ -124,6 +132,40 @@ func TestAgentHandlePlanScalingRouteAndMonotonicEpoch(t *testing.T) {
 	}
 	if len(scaler.calls) != 2 || len(routes.specs) != 2 {
 		t.Fatal("FailStatic must not mutate cluster state")
+	}
+}
+
+func TestAgentObserveModeDoesNotMutateCluster(t *testing.T) {
+	cache := store.NewPlanCache(t.TempDir() + "/last-plan.json")
+	scaler := &fakeScaler{}
+	routes := &fakeRoutes{}
+	cfg := Config{
+		Pool: "aws-eu", ClusterName: "prod-aws-eu-1", Namespace: "commerce", Mode: "observe",
+		OwnedPools:  map[string]bool{"aws-eu": true},
+		Deployments: map[string]DeploymentTarget{"acme/prod/checkout": {Namespace: "commerce", DeploymentName: "checkout"}},
+		Route: &RouteConfig{GatewayName: "gw", Pools: map[string]envoy.BackendTarget{
+			"gcp-eu": {IngressEndpoint: "https://x:443", TLSSAN: "spiffe://x"},
+		}},
+	}
+	ag := New(cfg, fakeSource{}, nil, scaler, routes, cache)
+	if err := ag.HandlePlan(context.Background(), validPlan(1, 4, 2, 6000, 4000)); err != nil {
+		t.Fatalf("observe HandlePlan: %v", err)
+	}
+	if len(scaler.calls) != 0 || len(routes.specs) != 0 {
+		t.Fatalf("observe mode mutated cluster: scaler=%+v routes=%+v", scaler.calls, routes.specs)
+	}
+	cached, err := cache.Load()
+	if err != nil || cached.Epoch != 1 {
+		t.Fatalf("observe mode should cache plan: %+v err=%v", cached, err)
+	}
+	if ag.LastPlan() == nil || ag.LastPlan().Epoch != 1 {
+		t.Fatalf("observe mode should remember last plan: %+v", ag.LastPlan())
+	}
+	// Invalid mode fails closed.
+	cfg.Mode = "bogus"
+	bad := New(cfg, fakeSource{}, nil, scaler, routes, store.NewPlanCache(t.TempDir()+"/p.json"))
+	if err := bad.HandlePlan(context.Background(), validPlan(1, 1, 0, 10000, 0)); err == nil {
+		t.Fatal("invalid mode should be rejected")
 	}
 }
 

@@ -7,6 +7,7 @@ import (
 	"crypto/x509"
 	"errors"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -19,7 +20,9 @@ import (
 	"github.com/radryc/atlas/internal/gateway"
 	"github.com/radryc/atlas/internal/store"
 	"github.com/radryc/atlas/internal/telemetry"
+	"github.com/radryc/atlas/internal/tlsconfig"
 	atlasv1 "github.com/radryc/atlas/pkg/proto/atlas/v1"
+	"github.com/radryc/monofs/pkg/pqtls"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
@@ -50,23 +53,43 @@ func run() error {
 	}()
 	metrics, _ := telemetry.NewMetrics()
 
-	st := store.NewFS(storeRoot)
+	st, closeStore, err := store.OpenFromEnv(storeRoot)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = closeStore() }()
 	pools, err := loadProviderPools(ctx, st)
 	if err != nil {
 		return err
 	}
-	reporter, flushReporter := buildReporter(ctx, metrics)
+	gw := gateway.NewGateway(gateway.StoreKeyResolver{Store: st}, pools)
+	reporter, flushReporter := buildReporter(ctx, metrics, gw)
 	if flushReporter != nil {
 		defer flushReporter()
 	}
-	gw := gateway.NewGateway(gateway.StoreKeyResolver{Store: st}, pools)
 	gw.Reporter = reporter
 	gw.Metrics = metrics
 
+	httpTLSCfg, httpTLSEnabled, err := tlsconfig.ServerTLSHTTP(
+		os.Getenv("ATLAS_TLS_CERT_FILE"),
+		os.Getenv("ATLAS_TLS_KEY_FILE"),
+		os.Getenv("ATLAS_TLS_CA_FILE"),
+		false,
+	)
+	if err != nil {
+		return err
+	}
+	listener, err := net.Listen("tcp", listen)
+	if err != nil {
+		return err
+	}
+	if httpTLSEnabled {
+		listener = tls.NewListener(listener, httpTLSCfg)
+	}
 	srv := &http.Server{Addr: listen, Handler: gw, ReadHeaderTimeout: 10 * time.Second}
 	go func() {
-		log.Printf("atlas-gateway: listening on %s (%d provider pools)", listen, len(pools))
-		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		log.Printf("atlas-gateway: listening on %s (%d provider pools, tls=%v)", listen, len(pools), httpTLSEnabled)
+		if err := srv.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			log.Printf("atlas-gateway: server error: %v", err)
 		}
 	}()
@@ -80,7 +103,7 @@ type configFile struct {
 	Pools []gateway.ProviderPool `yaml:"pools" json:"pools"`
 }
 
-func loadProviderPools(ctx context.Context, st *store.FSStore) ([]gateway.ProviderPool, error) {
+func loadProviderPools(ctx context.Context, st store.Store) ([]gateway.ProviderPool, error) {
 	if path := strings.TrimSpace(os.Getenv("ATLAS_GATEWAY_CONFIG")); path != "" {
 		raw, err := os.ReadFile(path)
 		if err != nil {
@@ -132,6 +155,20 @@ func loadProviderPools(ctx context.Context, st *store.FSStore) ([]gateway.Provid
 			TPMLimit:       api.TPMLimit,
 			MaxConcurrency: api.MaxConcurrency,
 		}
+		// Populate CapacityPoolSet membership so virtual-key AllowedPoolSets
+		// ACLs are enforced by the gateway.
+		setPaths, _ := st.List(ctx, "poolsets/")
+		for _, sp := range setPaths {
+			var set domain.CapacityPoolSet
+			if _, err := store.GetYAML(ctx, st, sp, &set); err != nil {
+				continue
+			}
+			for _, member := range set.Spec.Pools {
+				if member == pool.Metadata.Name {
+					provider.PoolSets = append(provider.PoolSets, set.Metadata.Name)
+				}
+			}
+		}
 		if provider.InputPer1M == 0 && provider.OutputPer1M == 0 {
 			provider.InputPer1M = rate.Spec.VCPUHourlyUSD
 			provider.OutputPer1M = rate.Spec.MemoryGiBHourlyUSD
@@ -141,12 +178,12 @@ func loadProviderPools(ctx context.Context, st *store.FSStore) ([]gateway.Provid
 	return out, nil
 }
 
-func buildReporter(ctx context.Context, metrics *telemetry.Metrics) (gateway.UsageReporter, func()) {
+func buildReporter(ctx context.Context, metrics *telemetry.Metrics, gw *gateway.Gateway) (gateway.UsageReporter, func()) {
 	addr := strings.TrimSpace(os.Getenv("ATLAS_ATLASD_ADDR"))
 	if addr == "" {
 		return nil, nil
 	}
-	sender := &grpcUsageSender{addr: addr}
+	sender := &grpcUsageSender{addr: addr, gw: gw}
 	rep := gateway.NewAsyncReporter(sender.send, 16)
 	return rep, func() {
 		fctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
@@ -158,56 +195,132 @@ func buildReporter(ctx context.Context, metrics *telemetry.Metrics) (gateway.Usa
 
 type grpcUsageSender struct {
 	addr   string
+	gw     *gateway.Gateway
 	mu     sync.Mutex
 	conn   *grpc.ClientConn
 	stream atlasv1.AtlasControl_ReportGatewayUsageClient
+	gen    uint64
 }
 
-func (s *grpcUsageSender) connect(ctx context.Context) error {
-	if s.stream != nil {
-		return nil
-	}
+func (s *grpcUsageSender) dial(ctx context.Context) (*grpc.ClientConn, atlasv1.AtlasControl_ReportGatewayUsageClient, error) {
 	opts := []grpc.DialOption{grpc.WithTransportCredentials(insecure.NewCredentials())}
-	if cert, key, ca := os.Getenv("ATLAS_TLS_CERT_FILE"), os.Getenv("ATLAS_TLS_KEY_FILE"), os.Getenv("ATLAS_TLS_CA_FILE"); cert != "" || key != "" || ca != "" {
+	clientCfg, clientTLSEnabled, err := tlsconfig.ClientTLS(
+		os.Getenv("ATLAS_TLS_CERT_FILE"),
+		os.Getenv("ATLAS_TLS_KEY_FILE"),
+		os.Getenv("ATLAS_TLS_CA_FILE"),
+		os.Getenv("ATLAS_TLS_SERVER_NAME"),
+		nil,
+	)
+	if err != nil {
+		return nil, nil, err
+	}
+	if clientTLSEnabled {
+		opts = []grpc.DialOption{grpc.WithTransportCredentials(credentials.NewTLS(clientCfg))}
+	} else if cert, key, ca := os.Getenv("ATLAS_TLS_CERT_FILE"), os.Getenv("ATLAS_TLS_KEY_FILE"), os.Getenv("ATLAS_TLS_CA_FILE"); cert != "" || key != "" || ca != "" {
 		tlsCfg := &tls.Config{MinVersion: tls.VersionTLS12, ServerName: os.Getenv("ATLAS_TLS_SERVER_NAME")}
 		if ca != "" {
 			raw, err := os.ReadFile(ca)
 			if err != nil {
-				return err
+				return nil, nil, err
 			}
 			pool := x509.NewCertPool()
 			if !pool.AppendCertsFromPEM(raw) {
-				return errors.New("CA file has no certificates")
+				return nil, nil, errors.New("CA file has no certificates")
 			}
 			tlsCfg.RootCAs = pool
 		}
 		if cert != "" || key != "" {
 			pair, err := tls.LoadX509KeyPair(cert, key)
 			if err != nil {
-				return err
+				return nil, nil, err
 			}
 			tlsCfg.Certificates = []tls.Certificate{pair}
+		}
+		tlsCfg, err = pqtls.Apply(tlsCfg)
+		if err != nil {
+			return nil, nil, err
 		}
 		opts = []grpc.DialOption{grpc.WithTransportCredentials(credentials.NewTLS(tlsCfg))}
 	}
 	conn, err := grpc.NewClient(s.addr, opts...)
 	if err != nil {
-		return err
+		return nil, nil, err
 	}
 	stream, err := atlasv1.NewAtlasControlClient(conn).ReportGatewayUsage(ctx)
 	if err != nil {
 		_ = conn.Close()
+		return nil, nil, err
+	}
+	return conn, stream, nil
+}
+
+// connectLocked establishes the stream and starts a receiver that consumes
+// APIPoolPlan responses from atlasd (cooldowns and pool weights).
+func (s *grpcUsageSender) connectLocked(ctx context.Context) error {
+	if s.stream != nil {
+		return nil
+	}
+	conn, stream, err := s.dial(ctx)
+	if err != nil {
 		return err
 	}
 	s.conn = conn
 	s.stream = stream
+	s.gen++
+	gen := s.gen
+	go s.recvLoop(stream, gen)
 	return nil
+}
+
+func (s *grpcUsageSender) recvLoop(stream atlasv1.AtlasControl_ReportGatewayUsageClient, gen uint64) {
+	for {
+		plan, err := stream.Recv()
+		if err != nil {
+			s.reset(gen)
+			return
+		}
+		if s.gw == nil || plan == nil {
+			continue
+		}
+		allocs := make([]domain.PoolAllocation, 0, len(plan.GetAllocations()))
+		for _, a := range plan.GetAllocations() {
+			allocs = append(allocs, domain.PoolAllocation{
+				Pool:           a.GetPool(),
+				TargetReplicas: int(a.GetTargetReplicas()),
+				TrafficWeight:  int(a.GetTrafficWeight()),
+				State:          domain.PoolHealthState(a.GetState()),
+				EstHourlyUSD:   a.GetEstHourlyUsd(),
+			})
+		}
+		if err := s.gw.ApplyAPIPoolPlan(plan.GetEpoch(), allocs, plan.GetCooldownPools()); err != nil && !errors.Is(err, gateway.ErrStaleAPIPoolPlan) {
+			log.Printf("atlas-gateway: apply API pool plan failed: %v", err)
+		}
+	}
+}
+
+func (s *grpcUsageSender) reset(gen uint64) {
+	s.mu.Lock()
+	if s.gen != gen {
+		s.mu.Unlock()
+		return
+	}
+	conn := s.conn
+	stream := s.stream
+	s.conn = nil
+	s.stream = nil
+	s.mu.Unlock()
+	if stream != nil {
+		_ = stream.CloseSend()
+	}
+	if conn != nil {
+		_ = conn.Close()
+	}
 }
 
 func (s *grpcUsageSender) send(ctx context.Context, events []gateway.UsageEvent) error {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	if err := s.connect(ctx); err != nil {
+	if err := s.connectLocked(ctx); err != nil {
+		s.mu.Unlock()
 		return err
 	}
 	batch := &atlasv1.GatewayUsageBatch{GatewayId: "atlas-gateway"}
@@ -219,27 +332,28 @@ func (s *grpcUsageSender) send(ctx context.Context, events []gateway.UsageEvent)
 		})
 	}
 	if err := s.stream.Send(batch); err != nil {
-		s.stream = nil
-		if s.conn != nil {
-			_ = s.conn.Close()
-			s.conn = nil
-		}
+		gen := s.gen
+		s.mu.Unlock()
+		s.reset(gen)
 		return err
 	}
-	_, _ = s.stream.Recv()
+	s.mu.Unlock()
 	return nil
 }
 
 func (s *grpcUsageSender) close() {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.stream != nil {
-		_ = s.stream.CloseSend()
-		s.stream = nil
+	conn := s.conn
+	stream := s.stream
+	s.conn = nil
+	s.stream = nil
+	s.gen++
+	s.mu.Unlock()
+	if stream != nil {
+		_ = stream.CloseSend()
 	}
-	if s.conn != nil {
-		_ = s.conn.Close()
-		s.conn = nil
+	if conn != nil {
+		_ = conn.Close()
 	}
 }
 

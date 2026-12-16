@@ -12,13 +12,13 @@ import (
 
 type Replicator struct {
 	Source store.Store
-	Dest   *store.FSStore
+	Dest   store.Store
 	// SkipLease excludes the active leader lease so a standby region can keep
 	// its own lease ownership semantics.
 	SkipLease bool
 }
 
-func NewReplicator(source store.Store, dest *store.FSStore) *Replicator {
+func NewReplicator(source, dest store.Store) *Replicator {
 	return &Replicator{Source: source, Dest: dest, SkipLease: true}
 }
 
@@ -51,6 +51,11 @@ func (r *Replicator) SyncOnce(ctx context.Context) (Result, error) {
 		srcSet[p] = true
 		obj, err := r.Source.Get(ctx, p)
 		if err != nil {
+			if errors.Is(err, store.ErrNotFound) {
+				// The source deleted the object between List and Get.
+				delete(srcSet, p)
+				continue
+			}
 			return res, err
 		}
 		expected := ""

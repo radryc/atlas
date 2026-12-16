@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/radryc/atlas/internal/domain"
+	"github.com/radryc/atlas/internal/store"
 )
 
 func TestGossipNodeExchangesSupplyAcrossPeers(t *testing.T) {
@@ -128,5 +129,28 @@ func TestGossipPartialPeerFailureAndFallbackPlan(t *testing.T) {
 	}
 	if !foundSpill {
 		t.Fatalf("fallback plan did not spill to peer supply pool: %+v", plan.Allocations)
+	}
+
+	// Runtime fail-static fallback path applies the locally computed plan.
+	scaler := &fakeScaler{}
+	cache := store.NewPlanCache(t.TempDir() + "/last-plan.json")
+	ag := New(Config{
+		Pool: "aws-eu", ClusterName: "cluster-aws", Namespace: "commerce", Mode: "active",
+		OwnedPools:  map[string]bool{"aws-eu": true},
+		Deployments: map[string]DeploymentTarget{"acme/prod/checkout": {Namespace: "commerce", DeploymentName: "checkout"}},
+	}, nil, nil, scaler, nil, cache)
+	ag.Gossip = home
+	fallbackPlan, err := ag.FailStaticWithFallback(context.Background(), &cfg)
+	if err != nil {
+		t.Fatalf("FailStaticWithFallback: %v", err)
+	}
+	if fallbackPlan == nil || fallbackPlan.Trace.Trigger != "stockout" {
+		t.Fatalf("fallback plan = %+v", fallbackPlan)
+	}
+	if !ag.FailStaticActive() {
+		t.Fatal("agent should remain fail-static")
+	}
+	if cached, err := cache.Load(); err != nil || cached.Epoch != fallbackPlan.Epoch {
+		t.Fatalf("fallback plan not cached: %+v err=%v", cached, err)
 	}
 }

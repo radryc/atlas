@@ -82,6 +82,11 @@ func workloadIdentity(labels map[string]string) (tenant, partition, service stri
 		tenant = "default"
 	}
 	partition = labelValue(labels, "guardian.strata.io/partition", "strata.io/partition", "atlas.strata.io/partition")
+	if partition == "" {
+		// Unlabeled substrate workloads still produce a valid supply snapshot;
+		// Atlas ignores them unless a WorkloadCapacity targets default/default.
+		partition = "default"
+	}
 	service = labelValue(labels, "strata.io/service", "atlas.strata.io/service", "app.kubernetes.io/name", "app", "k8s-app")
 	if service == "" {
 		service = "unknown"

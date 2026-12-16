@@ -1,6 +1,9 @@
 package domain
 
-import "time"
+import (
+	"math"
+	"time"
+)
 
 const (
 	PlacementStateSteadyLocal     = "STEADY_LOCAL"
@@ -58,4 +61,33 @@ func (p *PlacementPlan) EstimatedHourlyUSD() float64 {
 		total += a.EstHourlyUSD
 	}
 	return total
+}
+
+// SameDecision reports whether two plans represent the same actionable
+// placement decision. Epoch, timestamps, dwell windows and candidate scoring
+// noise are intentionally ignored so steady reconciles do not create new
+// epochs or decision-timeline events when nothing placement-relevant changed.
+func (p PlacementPlan) SameDecision(other PlacementPlan) bool {
+	if p.WorkloadKey != other.WorkloadKey || p.State != other.State {
+		return false
+	}
+	if p.Trace.Trigger != other.Trace.Trigger ||
+		p.Trace.ExpectedRelease != other.Trace.ExpectedRelease ||
+		p.Trace.Summary != other.Trace.Summary {
+		return false
+	}
+	if len(p.Allocations) != len(other.Allocations) {
+		return false
+	}
+	for i := range p.Allocations {
+		a, b := p.Allocations[i], other.Allocations[i]
+		if a.Pool != b.Pool ||
+			a.TargetReplicas != b.TargetReplicas ||
+			a.TrafficWeight != b.TrafficWeight ||
+			a.State != b.State ||
+			math.Abs(a.EstHourlyUSD-b.EstHourlyUSD) > 1e-6 {
+			return false
+		}
+	}
+	return true
 }

@@ -1,9 +1,17 @@
 # syntax=docker/dockerfile:1
 FROM golang:1.26 AS build
-WORKDIR /src
+WORKDIR /src/atlas
 COPY go.mod go.sum ./
-RUN go mod download
 COPY . .
+# atlas/go.mod replaces github.com/radryc/monofs with ../monofs, and monofs
+# itself replaces kvs/cfg/sse/sqlagregator with sibling modules. BuildKit named
+# contexts keep the same workspace layout as local development.
+COPY --from=monofs . /src/monofs
+COPY --from=kvs . /src/kvs
+COPY --from=cfg . /src/cfg
+COPY --from=sse . /src/sse
+COPY --from=sqlagregator . /src/sqlagregator
+RUN go mod download
 ARG TARGET=atlasd
 RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/atlas ./cmd/${TARGET}
 

@@ -13,6 +13,7 @@ import (
 	"go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracegrpc"
 	metricapi "go.opentelemetry.io/otel/metric"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
+	"go.opentelemetry.io/otel/sdk/resource"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/trace"
 )
@@ -53,12 +54,10 @@ func Init(ctx context.Context, cfg Config) (func(context.Context) error, error) 
 		return nil, err
 	}
 	_ = insecure
-	tp := sdktrace.NewTracerProvider(sdktrace.WithBatcher(traceExp))
-	mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(sdkmetric.NewPeriodicReader(metricExp, sdkmetric.WithInterval(15*time.Second))))
-	otel.SetTracerProvider(tp)
-	otel.SetMeterProvider(mp)
-
-	name := cfg.ServiceName
+	name := strings.TrimSpace(cfg.ServiceName)
+	if name == "" {
+		name = strings.TrimSpace(os.Getenv("OTEL_SERVICE_NAME"))
+	}
 	if name == "" {
 		name = "atlas"
 	}
@@ -66,7 +65,24 @@ func Init(ctx context.Context, cfg Config) (func(context.Context) error, error) 
 	if cfg.Environment != "" {
 		attrs = append(attrs, attribute.String("deployment.environment", cfg.Environment))
 	}
-	_ = attrs
+	res, err := resource.New(ctx,
+		resource.WithFromEnv(),
+		resource.WithTelemetrySDK(),
+		resource.WithAttributes(attrs...),
+	)
+	if err != nil {
+		return nil, err
+	}
+	tp := sdktrace.NewTracerProvider(
+		sdktrace.WithBatcher(traceExp),
+		sdktrace.WithResource(res),
+	)
+	mp := sdkmetric.NewMeterProvider(
+		sdkmetric.WithReader(sdkmetric.NewPeriodicReader(metricExp, sdkmetric.WithInterval(15*time.Second))),
+		sdkmetric.WithResource(res),
+	)
+	otel.SetTracerProvider(tp)
+	otel.SetMeterProvider(mp)
 
 	return func(shutdownCtx context.Context) error {
 		err1 := tp.Shutdown(shutdownCtx)

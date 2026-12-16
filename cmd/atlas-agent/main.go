@@ -17,8 +17,10 @@ import (
 
 	"github.com/radryc/atlas/internal/agent"
 	"github.com/radryc/atlas/internal/envoy"
+	"github.com/radryc/atlas/internal/optimizer"
 	"github.com/radryc/atlas/internal/store"
 	"github.com/radryc/atlas/internal/supply"
+	"github.com/radryc/atlas/internal/tlsconfig"
 )
 
 func main() {
@@ -94,10 +96,39 @@ func run() error {
 		Pool:        pool,
 		ClusterName: clusterName,
 		Namespace:   namespace,
+		Mode:        strings.ToLower(envOr("ATLAS_MODE", "observe")),
 		OwnedPools:  owned,
 		Route:       routeCfg,
 	}
 	planCache := store.NewPlanCache(planCachePath)
+
+	// Phase 4 v2 fallback planning config (optional). When configured together
+	// with peer gossip, atlas-agent recomputes a local plan on atlasd outage.
+	var fallbackCfg *agent.FallbackConfig
+	if path := strings.TrimSpace(os.Getenv("ATLAS_FALLBACK_CONFIG")); path != "" {
+		sc, scErr := optimizer.LoadScenario(path)
+		if scErr != nil {
+			log.Printf("atlas-agent: fallback config %s invalid: %v", path, scErr)
+		} else if in, inErr := sc.ToInput(); inErr != nil {
+			log.Printf("atlas-agent: fallback config %s invalid: %v", path, inErr)
+		} else {
+			fallbackCfg = &agent.FallbackConfig{
+				Workload:        in.Workload,
+				PoolSet:         in.PoolSet,
+				Pools:           in.Pools,
+				Rates:           in.Rates,
+				Commitments:     in.Commitments,
+				Supply:          in.Supply,
+				OutOfSyncPools:  in.OutOfSyncPools,
+				ExpectedRelease: in.ExpectedRelease,
+				PreviousRelease: in.PreviousRelease,
+				PreviousPlan:    in.PreviousPlan,
+				Guard:           in.Guard,
+				Now:             in.Now,
+			}
+			log.Printf("atlas-agent: fallback planning config loaded from %s", path)
+		}
+	}
 
 	// Phase 4 v2: peer-to-peer supply gossip fallback (optional).
 	var gossipNode *agent.GossipNode
@@ -150,13 +181,33 @@ func run() error {
 		ServerName:       os.Getenv("ATLAS_TLS_SERVER_NAME"),
 		AllowedSPIFFEIDs: splitCSV(os.Getenv("ATLAS_TLS_ALLOWED_SPIFFE_IDS")),
 	}
+	if tlsEnv, tlsErr := tlsconfig.Load(); tlsErr != nil {
+		return tlsErr
+	} else if tlsEnv.Mode != tlsconfig.ModeOff {
+		if grpcCfg.CertFile == "" {
+			grpcCfg.CertFile = tlsEnv.CertFile
+		}
+		if grpcCfg.KeyFile == "" {
+			grpcCfg.KeyFile = tlsEnv.KeyFile
+		}
+		if grpcCfg.CAFile == "" {
+			grpcCfg.CAFile = tlsEnv.CAFile
+		}
+		if grpcCfg.ServerName == "" {
+			grpcCfg.ServerName = tlsEnv.ServerName
+		}
+		if len(grpcCfg.AllowedSPIFFEIDs) == 0 {
+			grpcCfg.AllowedSPIFFEIDs = tlsEnv.ExpectedSPIFFEIDs
+		}
+	}
 
 	for ctx.Err() == nil {
 		stream, err := agent.OpenGRPCStream(ctx, grpcCfg)
 		if err != nil {
 			log.Printf("atlas-agent: connect atlasd: %v; staying fail-static", err)
 			ag := agent.New(cfg, source, nil, scaler, routeReconciler, planCache)
-			if plan, ferr := ag.FailStatic(); ferr == nil {
+			ag.Gossip = gossipNode
+			if plan, ferr := ag.FailStaticWithFallback(ctx, fallbackCfg); ferr == nil && plan != nil {
 				log.Printf("atlas-agent: loaded fail-static plan epoch=%d workload=%s", plan.Epoch, plan.WorkloadKey)
 			}
 			sleepCtx(ctx, 2*time.Second)
@@ -198,7 +249,7 @@ func run() error {
 		case err := <-errCh:
 			log.Printf("atlas-agent: stream disconnected: %v; entering fail-static", err)
 			_ = stream.Close()
-			if plan, ferr := ag.FailStatic(); ferr == nil {
+			if plan, ferr := ag.FailStaticWithFallback(ctx, fallbackCfg); ferr == nil && plan != nil {
 				log.Printf("atlas-agent: fail-static plan epoch=%d workload=%s", plan.Epoch, plan.WorkloadKey)
 			}
 			sleepCtx(ctx, 2*time.Second)

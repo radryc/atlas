@@ -74,6 +74,33 @@ func TestBuildSnapshotAggregatesSupplyAndWorkloads(t *testing.T) {
 	}
 }
 
+func TestBuildSnapshotUnlabeledWorkloadsAreValid(t *testing.T) {
+	now := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC)
+	obs := Observation{
+		Pool: "aws-eu", ClusterName: "prod-aws-eu-1",
+		Nodes: []Node{{Name: "n1", AllocatableCPU: 4000, AllocatableMem: 4 << 30}},
+		Deployments: []Deployment{{
+			Name: "web", Namespace: "strata", Labels: map[string]string{"app": "web"},
+			Replicas: 2, ReadyReplicas: 1,
+		}},
+		Pods: []Pod{{
+			Name: "web-1", Namespace: "strata", Phase: "Running", Ready: true,
+			Labels: map[string]string{"app": "web"}, RequestsCPU: 500, RequestsMem: 256 << 20,
+		}},
+	}
+	snap, err := BuildSnapshot(obs, now)
+	if err != nil {
+		t.Fatalf("BuildSnapshot: %v", err)
+	}
+	if len(snap.Workloads) != 1 {
+		t.Fatalf("workloads = %+v", snap.Workloads)
+	}
+	ws := snap.Workloads[0]
+	if ws.Tenant != "default" || ws.Partition != "default" || ws.Service != "web" {
+		t.Fatalf("workload identity = %+v", ws)
+	}
+}
+
 func TestExponentialCooldownWithJitter(t *testing.T) {
 	now := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC)
 	tracker := NewCooldownTracker()
@@ -104,6 +131,21 @@ func TestExponentialCooldownWithJitter(t *testing.T) {
 	tracker.Reset("aws-eu")
 	if tracker.Active("aws-eu") || tracker.Level("aws-eu") != 0 {
 		t.Fatal("reset failed")
+	}
+}
+
+func TestClassifyEventIgnoresSchedulerPreemptionHint(t *testing.T) {
+	stockout, preemption := ClassifyEvent(CapacityEvent{
+		Kind:    "Pod",
+		Reason:  "FailedScheduling",
+		Message: "0/1 nodes are available: 1 node(s) had untolerated taint(s). preemption: 0/1 nodes are available: 1 Preemption is not helpful for scheduling.",
+	})
+	if stockout || preemption {
+		t.Fatalf("scheduler hint classified as stockout=%v preemption=%v", stockout, preemption)
+	}
+	stockout, preemption = ClassifyEvent(CapacityEvent{Kind: "Pod", Reason: "Preempted", Message: "pod preempted on spot node"})
+	if stockout || !preemption {
+		t.Fatalf("real preemption classified as stockout=%v preemption=%v", stockout, preemption)
 	}
 }
 

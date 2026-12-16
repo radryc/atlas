@@ -33,6 +33,16 @@ func (s *GRPCServer) ReportSupply(stream atlasv1.AtlasControl_ReportSupplyServer
 	planCh, cancel := s.Controller.Subscribe()
 	defer cancel()
 
+	// Send the current effective plans immediately so reconnecting or newly
+	// started agents do not have to wait for the next placement change.
+	for _, key := range s.Controller.CurrentPlans() {
+		if plan, ok := s.Controller.CurrentPlan(key); ok {
+			if err := stream.Send(placementPlanToProto(plan)); err != nil {
+				return err
+			}
+		}
+	}
+
 	sendErr := make(chan error, 1)
 	go func() {
 		for {
@@ -75,7 +85,13 @@ func (s *GRPCServer) ReportSupply(stream atlasv1.AtlasControl_ReportSupplyServer
 				recvErr <- status.Errorf(codes.InvalidArgument, "upsert supply: %v", err)
 				return
 			}
-			if _, err := s.Controller.ReconcileAll(ctx); err != nil {
+			// Detach from the agent stream context: the plan is persisted and
+			// fanned out even if the peer disconnects while timeline emission
+			// or replication is still in flight.
+			rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+			_, err = s.Controller.ReconcileAll(rctx)
+			cancel()
+			if err != nil {
 				log.Printf("atlasd: reconcile after supply %s failed: %v", snap.Pool, err)
 			}
 		}

@@ -30,6 +30,7 @@ type Controller struct {
 	store store.Store
 	now   func() time.Time
 
+	reconcileMu sync.Mutex
 	mu          sync.RWMutex
 	supply      map[string]domain.SupplySnapshot
 	outOfSync   map[string]bool
@@ -263,6 +264,11 @@ func (c *Controller) LoadDrains(ctx context.Context, now time.Time) (map[string]
 // ReconcileAll reloads desired state from the store, runs the optimizer for
 // every WorkloadCapacity, persists plans/decision traces, and publishes them.
 func (c *Controller) ReconcileAll(ctx context.Context) ([]domain.PlacementPlan, error) {
+	// Multiple agent streams and the periodic loop trigger reconciles
+	// concurrently. Serialize them so plan epoch assignment, persistence and
+	// fan-out stay monotonic for every subscriber.
+	c.reconcileMu.Lock()
+	defer c.reconcileMu.Unlock()
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -362,6 +368,18 @@ func (c *Controller) ReconcileAll(ctx context.Context) ([]domain.PlacementPlan, 
 		plan, err := optimizer.Optimize(in)
 		if err != nil {
 			errs = append(errs, fmt.Errorf("optimize %s: %w", key, err))
+			continue
+		}
+		if prev != nil && prev.SameDecision(plan) {
+			// No placement-relevant change: keep the existing epoch and
+			// DecisionTrace instead of writing and emitting an identical
+			// decision every reconcile tick. If the plan was loaded from
+			// storage after an atlasd restart, publish it once so connected
+			// agents receive the current effective plan.
+			if _, inMemory := c.CurrentPlan(key); !inMemory {
+				c.publishPlan(*prev)
+			}
+			plans = append(plans, *prev)
 			continue
 		}
 		if err := c.persistPlan(ctx, plan); err != nil {

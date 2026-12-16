@@ -60,6 +60,10 @@ type Config struct {
 	Pool        string
 	ClusterName string
 	Namespace   string
+	// Mode is "observe" (compute/cache plans without mutating cluster state)
+	// or "active" (apply scaling and Tier-1 routes). Empty defaults to active
+	// for direct callers; cmd/atlas-agent defaults to observe via env.
+	Mode        string
 	OwnedPools  map[string]bool
 	Deployments map[string]DeploymentTarget
 	Route       *RouteConfig
@@ -207,20 +211,61 @@ func (a *Agent) HandlePlan(ctx context.Context, plan *domain.PlacementPlan) erro
 	if err := plan.Validate(); err != nil {
 		return fmt.Errorf("agent: invalid plan: %w", err)
 	}
+	mode := strings.ToLower(strings.TrimSpace(a.cfg.Mode))
+	if mode == "" {
+		mode = "active"
+	}
+	if mode != "observe" && mode != "active" {
+		return fmt.Errorf("agent: invalid ATLAS_MODE %q (want observe or active)", a.cfg.Mode)
+	}
 	a.mu.Lock()
 	lastEpoch := a.lastEpoch
+	lastPlan := a.lastPlan
 	a.mu.Unlock()
-	if lastEpoch > 0 && plan.Epoch <= lastEpoch {
-		return fmt.Errorf("%w: received epoch %d, last applied %d", store.ErrStaleEpoch, plan.Epoch, lastEpoch)
+	if lastEpoch > 0 {
+		if plan.Epoch < lastEpoch {
+			return fmt.Errorf("%w: received epoch %d, last applied %d", store.ErrStaleEpoch, plan.Epoch, lastEpoch)
+		}
+		if plan.Epoch == lastEpoch {
+			if lastPlan != nil && plan.SameDecision(*lastPlan) {
+				// Idempotent replay of the plan already applied by this agent.
+				return nil
+			}
+			return fmt.Errorf("%w: conflicting plan for epoch %d", store.ErrStaleEpoch, plan.Epoch)
+		}
 	}
+	sameEpochReplay := false
 	if a.cache != nil {
 		if existing, err := a.cache.Load(); err == nil {
-			if plan.Epoch <= existing.Epoch {
+			if plan.Epoch < existing.Epoch {
 				return fmt.Errorf("%w: received epoch %d, cached epoch %d", store.ErrStaleEpoch, plan.Epoch, existing.Epoch)
+			}
+			if plan.Epoch == existing.Epoch {
+				if !plan.SameDecision(*existing) {
+					return fmt.Errorf("%w: conflicting plan for cached epoch %d", store.ErrStaleEpoch, plan.Epoch)
+				}
+				// The process may have restarted with this plan already in its
+				// cache; treat it as an idempotent replay and re-apply without
+				// writing the cache again.
+				sameEpochReplay = true
 			}
 		} else if !errors.Is(err, store.ErrNotFound) {
 			return err
 		}
+	}
+
+	if mode == "observe" {
+		if a.cache != nil && !sameEpochReplay {
+			if err := a.cache.Accept(plan); err != nil {
+				return err
+			}
+		}
+		a.mu.Lock()
+		a.lastPlan = plan
+		a.lastEpoch = plan.Epoch
+		a.failStatic = false
+		a.mu.Unlock()
+		return nil
 	}
 
 	// Scale owned pools' Deployment replicas.
@@ -262,7 +307,7 @@ func (a *Agent) HandlePlan(ctx context.Context, plan *domain.PlacementPlan) erro
 			return fmt.Errorf("agent: reconcile tier-1 route: %w", err)
 		}
 	}
-	if a.cache != nil {
+	if a.cache != nil && !sameEpochReplay {
 		if err := a.cache.Accept(plan); err != nil {
 			return err
 		}

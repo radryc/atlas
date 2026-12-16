@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -133,6 +134,20 @@ func (s *Server) dispatch(w http.ResponseWriter, r *http.Request, p Principal) e
 	}
 }
 
+// deletePath removes an object with CAS. When the caller did not provide an
+// If-Match version, the current version is read and used as the expected CAS
+// value (same semantics as virtual-key revocation and operator CLIs).
+func (s *Server) deletePath(ctx context.Context, p string, expected string, principal Principal, reason string) error {
+	if expected == "" {
+		obj, err := s.Store.Get(ctx, p)
+		if err != nil {
+			return err
+		}
+		expected = obj.VersionID
+	}
+	return s.Store.Delete(ctx, p, expected, mutationCtx(principal, reason))
+}
+
 func mutationCtx(p Principal, reason string) store.MutationContext {
 	if reason == "" {
 		reason = "atlas API mutation"
@@ -261,7 +276,7 @@ func (s *Server) handlePools(w http.ResponseWriter, r *http.Request, p Principal
 		if err := requireScope(p, ScopeAdmin, "", ""); err != nil {
 			return err
 		}
-		return s.Store.Delete(r.Context(), path, expectedVersion(r), mutationCtx(p, "delete pool "+name))
+		return s.deletePath(r.Context(), path, expectedVersion(r), p, "delete pool "+name)
 	default:
 		return fmt.Errorf("%w: method not allowed", errBadRequest)
 	}
@@ -346,7 +361,7 @@ func (s *Server) handlePoolSets(w http.ResponseWriter, r *http.Request, p Princi
 		if err := requireScope(p, ScopeAdmin, "", ""); err != nil {
 			return err
 		}
-		return s.Store.Delete(r.Context(), path, expectedVersion(r), mutationCtx(p, "delete poolset "+name))
+		return s.deletePath(r.Context(), path, expectedVersion(r), p, "delete poolset "+name)
 	default:
 		return fmt.Errorf("%w: method not allowed", errBadRequest)
 	}
@@ -415,6 +430,14 @@ func (s *Server) handleRates(w http.ResponseWriter, r *http.Request, p Principal
 		w.Header().Set("X-Atlas-VersionId", svc.VersionID)
 		writeJSON(w, http.StatusOK, v)
 		return nil
+	case http.MethodDelete:
+		if err := requireScope(p, ScopeAdmin, "", ""); err != nil {
+			return err
+		}
+		if len(rest) != 1 {
+			return badRequestf("rate pool name is required")
+		}
+		return s.deletePath(r.Context(), store.RatePath(rest[0]), expectedVersion(r), p, "delete rate "+rest[0])
 	default:
 		return fmt.Errorf("%w: method not allowed", errBadRequest)
 	}
@@ -478,6 +501,14 @@ func (s *Server) handleCommitments(w http.ResponseWriter, r *http.Request, p Pri
 		w.Header().Set("X-Atlas-VersionId", svc.VersionID)
 		writeJSON(w, http.StatusOK, v)
 		return nil
+	case http.MethodDelete:
+		if err := requireScope(p, ScopeAdmin, "", ""); err != nil {
+			return err
+		}
+		if len(rest) != 1 {
+			return badRequestf("commitment name is required")
+		}
+		return s.deletePath(r.Context(), store.CommitPath(rest[0]), expectedVersion(r), p, "delete commitment "+rest[0])
 	default:
 		return fmt.Errorf("%w: method not allowed", errBadRequest)
 	}
@@ -568,7 +599,7 @@ func (s *Server) handleWorkloads(w http.ResponseWriter, r *http.Request, p Princ
 		if err := requireScope(p, ScopeOperate, tenant, partition); err != nil {
 			return err
 		}
-		return s.Store.Delete(r.Context(), path, expectedVersion(r), mutationCtx(p, "delete workload "+tenant+"/"+partition+"/"+service))
+		return s.deletePath(r.Context(), path, expectedVersion(r), p, "delete workload "+tenant+"/"+partition+"/"+service)
 	default:
 		return fmt.Errorf("%w: method not allowed", errBadRequest)
 	}

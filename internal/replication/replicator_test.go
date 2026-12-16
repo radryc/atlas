@@ -8,6 +8,29 @@ import (
 	"github.com/radryc/atlas/internal/store"
 )
 
+type listWithGhost struct {
+	store.Store
+	ghost string
+}
+
+func (l listWithGhost) List(ctx context.Context, prefix string) ([]string, error) {
+	paths, err := l.Store.List(ctx, prefix)
+	if err != nil {
+		return nil, err
+	}
+	return append(paths, l.ghost), nil
+}
+
+func TestReplicatorToleratesSourceDeleteDuringSync(t *testing.T) {
+	ctx := context.Background()
+	src := listWithGhost{Store: store.NewFS(t.TempDir()), ghost: "keys/default/ghost.yaml"}
+	dst := store.NewFS(t.TempDir())
+	rep := NewReplicator(src, dst)
+	if _, err := rep.SyncOnce(ctx); err != nil {
+		t.Fatalf("SyncOnce with vanished source path: %v", err)
+	}
+}
+
 func TestReplicatorMirrorsObjectsAndDeletes(t *testing.T) {
 	ctx := context.Background()
 	src := store.NewFS(t.TempDir())
