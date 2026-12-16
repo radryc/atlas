@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -48,6 +49,65 @@ func apiTestResources(now time.Time) map[string]any {
 		},
 	}
 	return map[string]any{"pool": pool, "poolset": poolset, "rate": rate, "workload": workload}
+}
+
+type extraPathStore struct {
+	store.Store
+	extra []string
+}
+
+func (s extraPathStore) List(ctx context.Context, prefix string) ([]string, error) {
+	paths, err := s.Store.List(ctx, prefix)
+	if err != nil {
+		return nil, err
+	}
+	return append(paths, s.extra...), nil
+}
+
+func TestHandleKeysListSkipsMissingObjects(t *testing.T) {
+	ctx := context.Background()
+	fs := store.NewFS(t.TempDir())
+	key := domain.VirtualKey{
+		KeyID: "key-live", Tenant: "acme", Partition: "prod",
+		KeyHashSHA256: strings.Repeat("a", 64), Enabled: true,
+	}
+	if _, err := store.PutYAML(ctx, fs, "keys/acme/key-live.yaml", key, "", store.MutationContext{
+		PrincipalID: "test", Reason: "seed test key",
+	}); err != nil {
+		t.Fatalf("seed key: %v", err)
+	}
+	st := extraPathStore{Store: fs, extra: []string{"keys/acme/key-stale.yaml"}}
+	srv := &Server{
+		Store: st,
+		Auth: StaticAuthenticator{Tokens: map[string]Principal{
+			"admin": AdminPrincipal("admin@example.com"),
+		}},
+		Version: "dev",
+	}
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	req, err := http.NewRequest(http.MethodGet, ts.URL+"/v1/keys", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer admin")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /v1/keys = %d body=%s", resp.StatusCode, body)
+	}
+	var keys []domain.VirtualKey
+	if err := json.Unmarshal(body, &keys); err != nil {
+		t.Fatalf("decode keys: %v (%s)", err, body)
+	}
+	if len(keys) != 1 || keys[0].KeyID != "key-live" {
+		t.Fatalf("keys = %+v, want only key-live", keys)
+	}
 }
 
 func TestHTTPAPIACLCRUDAndAudit(t *testing.T) {
