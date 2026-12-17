@@ -889,6 +889,13 @@ func (s *Server) handleKeys(w http.ResponseWriter, r *http.Request, p Principal,
 		for _, path := range paths {
 			var v domain.VirtualKey
 			if _, err := store.GetYAML(r.Context(), s.Store, path, &v); err != nil {
+				// A version record can outlive its node content after an
+				// interrupted mutation or storage repair. Listing keys must not
+				// fail entirely because one stale path is unreadable; the
+				// read path retires such records when they are accessed.
+				if errors.Is(err, store.ErrNotFound) {
+					continue
+				}
 				return err
 			}
 			if !p.Allows(v.Tenant, v.Partition) {
